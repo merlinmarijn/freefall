@@ -17,6 +17,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 use crate::engine::{Cmd, Config, Engine};
 use crate::look::{self, card, palette, primary, segments, small, strong};
 use crate::native;
+use crate::plan::{CodexPlan, Plan};
 use crate::providers::{self, PROVIDERS};
 use crate::speech::SpeechModel;
 use crate::state::{Confirm, Connection, Outcome, Shared, State, Task};
@@ -81,6 +82,7 @@ pub struct App {
     /// Frames drawn so far.
     frames: u32,
     speech: SpeechModel,
+    codex: CodexPlan,
     hotkeys: Option<Hotkeys>,
     hotkey_notes: Vec<String>,
     shortcut_drafts: [String; 2],
@@ -155,6 +157,7 @@ impl App {
             spoken: (None, 0),
             talk_ended: 0,
             frames: 0,
+            codex: CodexPlan::new(parts.python.clone()),
             speech: SpeechModel::new(parts.python),
             hotkeys: None,
             hotkey_notes: Vec::new(),
@@ -475,7 +478,14 @@ impl App {
                         self.view = View::Setup(2);
                     }
                     if !ready {
-                        ui.label(small(ui, "Save a key first."));
+                        ui.label(small(
+                            ui,
+                            if self.settings.provider == providers::PLAN {
+                                "Sign in first."
+                            } else {
+                                "Save a key first."
+                            },
+                        ));
                     }
                 });
             }
@@ -507,9 +517,11 @@ impl App {
     }
 
     fn model_ready(&self) -> bool {
-        providers::by_vendor(&self.settings.provider)
-            .key
-            .is_none_or(|k| self.saved_keys.get(k) == Some(&true))
+        let p = providers::by_vendor(&self.settings.provider);
+        if p.vendor == providers::PLAN {
+            return self.codex.plan() == Some(Plan::SignedIn);
+        }
+        p.key.is_none_or(|k| self.saved_keys.get(k) == Some(&true))
     }
 
     /// Provider, model and key. The setup and the settings share it.
@@ -534,13 +546,23 @@ impl App {
             ui.label(small(ui, p.hint));
             if let Some(url) = p.url {
                 ui.hyperlink_to(
-                    look::link(ui, if p.key.is_some() { "Get a key" } else { "Get Ollama" }),
+                    look::link(
+                        ui,
+                        match p.vendor {
+                            providers::PLAN => "About Codex",
+                            "ollama" => "Get Ollama",
+                            _ => "Get a key",
+                        },
+                    ),
                     url,
                 );
             }
         });
         if p.scripted() {
             return;
+        }
+        if p.vendor == providers::PLAN {
+            self.plan_form(ui);
         }
         let label = ui.label(strong("Model", 13.0));
         let mut model = self.settings.models.get(p.vendor).cloned().unwrap_or_default();
@@ -561,6 +583,51 @@ impl App {
         }
         let Some(account) = p.key else { return };
         self.key_field(ui, p.name, account);
+    }
+
+    /// Whether the Codex CLI is there and signed in, and how to get there.
+    fn plan_form(&mut self, ui: &mut Ui) {
+        self.codex.poll();
+        card(ui, |ui| {
+            if self.codex.busy() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(if self.codex.signing_in {
+                        "Finish signing in to ChatGPT in your browser."
+                    } else {
+                        "Looking for the Codex CLI"
+                    });
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            let (text, sign_in) = match self.codex.plan() {
+                Some(Plan::SignedIn) => ("Signed in with ChatGPT. Ready to use.", false),
+                Some(Plan::SignedOut) => ("The Codex CLI is installed, but not signed in.", true),
+                Some(Plan::ApiKey) => ("Codex is signed in with an API key, not with a ChatGPT plan.", true),
+                Some(Plan::Missing) => (
+                    "The Codex CLI was not found. Install it from OpenAI, then check again.",
+                    false,
+                ),
+                _ => ("The Codex CLI did not answer.", false),
+            };
+            ui.label(text);
+            if self.codex.plan() == Some(Plan::SignedIn) {
+                return;
+            }
+            ui.horizontal(|ui| {
+                if sign_in && primary(ui, "Sign in with ChatGPT").clicked() {
+                    self.codex.sign_in();
+                }
+                if ui.button("Check again").clicked() {
+                    self.codex.check();
+                }
+            });
+        });
+        ui.label(small(
+            ui,
+            "Tasks count toward your plan's limits. The sign-in stays with Codex; Freefall never sees it.",
+        ));
     }
 
     fn key_field(&mut self, ui: &mut Ui, name: &str, account: &'static str) {
@@ -1050,7 +1117,10 @@ impl App {
         }
         ui.separator();
         if ui
-            .checkbox(&mut self.settings.companion, "Show the companion next to the pointer")
+            .checkbox(
+                &mut self.settings.companion,
+                "Show the companion while Freefall works or listens",
+            )
             .changed()
         {
             if let Some(o) = &self.overlay {
@@ -1413,9 +1483,9 @@ impl App {
         let Some(dir) = self.shots.dir.clone().filter(|_| self.isolated) else {
             return;
         };
-        const NAMES: [&str; 12] = [
-            "setup1", "setup2", "setup3", "home", "consent", "running", "failed", "drive", "model", "voice", "general",
-            "ask",
+        const NAMES: [&str; 13] = [
+            "setup1", "setup2", "setup3", "home", "consent", "running", "failed", "drive", "model", "voice", "plan",
+            "general", "ask",
         ];
         let image = self.shots.image.lock().unwrap().take();
         if let Some(img) = image {
@@ -1441,6 +1511,8 @@ impl App {
         self.ask_drive = name == "drive";
         self.settings.provider = if name == "setup2" || name == "model" {
             "openrouter"
+        } else if name == "plan" {
+            providers::PLAN
         } else {
             "fake"
         }
@@ -1452,7 +1524,7 @@ impl App {
             "setup1" => View::Setup(0),
             "setup2" => View::Setup(1),
             "setup3" => View::Setup(2),
-            "model" | "voice" | "general" => View::Settings,
+            "model" | "voice" | "general" | "plan" => View::Settings,
             _ => View::Home,
         };
         self.page = match name {
@@ -1504,7 +1576,9 @@ impl App {
             self.shots.at = NAMES.len() - 1;
             self.shots.wait = 0;
         }
-        self.shots.wait += 1;
+        // The real status of this computer's Codex takes a moment.
+        let settling = name == "plan" && (self.codex.plan().is_none() || self.codex.busy());
+        self.shots.wait += !settling as u8;
         if self.shots.wait == 4 {
             let slot = self.shots.image.clone();
             ctx.request_screenshot(move |i| *slot.lock().unwrap() = Some(i));

@@ -12,6 +12,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -482,6 +483,10 @@ impl Worker {
             self.brain = None;
         }
         self.shared.update(|s| s.connection = Connection::Starting);
+        // One at a time in this process: between finding a free port and the
+        // brain listening on it, another start would find the same one.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _turn = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         let addr = free_addr()?;
         let token = owner::random_hex()?;
         let mut command = brain_command(&self.options.python, addr, &token, &self.cfg);
@@ -1018,6 +1023,15 @@ mod tests {
         Some(Rig { engine, shared, dir })
     }
 
+    /// Seconds to wait for a step: long only when a real model takes part.
+    fn limit() -> u64 {
+        if std::env::var_os("FREEFALL_E2E_PROVIDER").is_some() {
+            150
+        } else {
+            30
+        }
+    }
+
     impl Rig {
         fn send(&self, c: Cmd) {
             self.engine.tx.send(c).unwrap();
@@ -1031,7 +1045,7 @@ mod tests {
                 }
                 let (c, t, n) = (&s.connection, &s.task, &s.notice);
                 assert!(
-                    start.elapsed() < Duration::from_secs(45),
+                    start.elapsed() < Duration::from_secs(limit()),
                     "no {what}: {c:?} {t:?} {n:?} {:?}",
                     s.log
                 );
@@ -1220,24 +1234,30 @@ mod tests {
             dir,
         };
         r.send(Cmd::Configure(Box::new(Config {
-            provider: "fake:scripted".into(),
+            // A real model instead of the script, for example "chatgpt:default":
+            // it sees the fixture window and nothing else of this screen.
+            provider: std::env::var("FREEFALL_E2E_PROVIDER").unwrap_or("fake:scripted".into()),
             stt: "off".into(),
             mode: Some(Mode::Background),
             target: Some("freefall-fixture".into()),
             ..Config::default()
         })));
-        r.send(Cmd::Ask("fill in the name and press the button".into()));
+        r.send(Cmd::Ask(
+            "Type exactly: hello from freefall (in the Name field). Then press the button \"Press me\" once.".into(),
+        ));
         r.until("consent question", |s| s.consent.is_some());
         r.send(Cmd::Consent(true));
-        let s = r.until("end or question", |s| ended(s) || s.confirm.is_some());
-        if let Some(c) = &s.confirm {
+        println!("shared with: {:?}", r.shared.get().recipients);
+        let s = loop {
+            let s = r.until("end or question", |s| ended(s) || s.confirm.is_some());
+            let Some(c) = &s.confirm else { break s };
             println!("asked: {}", c.summary);
             r.send(Cmd::Confirm {
                 id: c.id.clone(),
                 yes: true,
             });
-        }
-        let s = r.until("end", ended);
+            r.until("the answer to be taken", |s| s.confirm.as_ref() != Some(c));
+        };
         println!("{:?}\n{:?}\n{:?}", s.task, s.notice, s.log);
         let _ = fixture.kill();
         let pressed: Vec<String> = out.map_while(Result::ok).collect();

@@ -8,6 +8,7 @@ mod engine;
 mod guard;
 mod look;
 mod native;
+mod plan;
 mod providers;
 mod speech;
 mod state;

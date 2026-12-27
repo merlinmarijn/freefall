@@ -3,6 +3,10 @@
 
 use std::collections::BTreeMap;
 
+/// The ChatGPT plan, through the Codex CLI the user installed and signed in
+/// with (`providers/chatgpt.py`): Freefall never sees the sign-in.
+pub const PLAN: &str = "chatgpt";
+
 pub struct Provider {
     pub name: &'static str,
     /// The brain's spec prefix, and what the settings store.
@@ -16,7 +20,7 @@ pub struct Provider {
     pub url: Option<&'static str>,
 }
 
-pub const PROVIDERS: [Provider; 7] = [
+pub const PROVIDERS: [Provider; 8] = [
     Provider {
         name: "Demo",
         vendor: "fake",
@@ -24,6 +28,14 @@ pub const PROVIDERS: [Provider; 7] = [
         model: "demo",
         hint: "A scripted model for a first look: no key, no network. It never acts.",
         url: None,
+    },
+    Provider {
+        name: "ChatGPT plan (Codex)",
+        vendor: PLAN,
+        key: None,
+        model: "default",
+        hint: "Uses your own ChatGPT subscription through the Codex CLI, with no API key.",
+        url: Some("https://developers.openai.com/codex/cli"),
     },
     Provider {
         name: "OpenRouter",
@@ -46,7 +58,7 @@ pub const PROVIDERS: [Provider; 7] = [
         vendor: "anthropic",
         key: Some("ANTHROPIC_API_KEY"),
         model: "claude-haiku-5-5",
-        hint: "Uses your Anthropic API account.",
+        hint: "Uses your Anthropic API account. Anthropic does not let other apps use a Claude plan.",
         url: Some("https://console.anthropic.com/settings/keys"),
     },
     Provider {
@@ -136,6 +148,8 @@ mod tests {
             "fake:demo",
             "the Demo has one script"
         );
+        assert_eq!(by_vendor(PLAN).spec(None), "chatgpt:default");
+        assert!(accounts(by_vendor(PLAN), "off").is_empty(), "no key goes along");
         assert_eq!(by_vendor("gone").vendor, "fake");
     }
 

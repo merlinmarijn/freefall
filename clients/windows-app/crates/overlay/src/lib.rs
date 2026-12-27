@@ -129,13 +129,11 @@ impl Overlay {
         self.shared().change(|s, now| s.buddy.set_state(state, now));
     }
 
-    /// Show or hide the companion (Settings). Drawings are not affected.
+    /// Whether the companion may show (Settings). It then shows only while
+    /// there is a task, a recording, a reply or a place to point at. Drawings
+    /// are not affected.
     pub fn show_companion(&self, on: bool) {
-        let pointer = win::pointer();
-        self.shared().change(|s, now| {
-            let pointer = pointer.unwrap_or(s.buddy.pose.tip);
-            s.buddy.show(on, pointer, now);
-        });
+        self.shared().change(|s, _| s.buddy.enable(on));
     }
 
     /// A speech bubble next to the companion; it fades by itself.
@@ -213,7 +211,7 @@ impl Overlay {
     fn point(&self, at: Pt, label: &str, element: Option<Rect>, fields: &[Rect], screens: &[Screen]) {
         let hidden = self.shared().change(|s, now| {
             s.buddy.fly_to(at, label, &s.screens, now);
-            !s.buddy.visible
+            !s.buddy.enabled
         });
         let scale = screen_at(screens, at).scale;
         let extra = |shape, rect, anchor, text: &str| {

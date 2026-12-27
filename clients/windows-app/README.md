@@ -32,6 +32,12 @@ clients (1.95), and its Linux crates pin another `zbus` than the Linux client.
   from Freefall while a window running as administrator has the focus.
 - **Voice.** Off by default. On this PC (Parakeet, a 670 MB download the user
   starts) or OpenAI. It records only while the talk shortcut is held.
+- **ChatGPT plan.** Instead of an API key: tasks go through the Codex CLI the
+  user installed and signed in with. Freefall asks it only whether it is signed
+  in. A Claude plan is not offered: Anthropic does not let other apps send
+  requests through one.
+- **The companion** shows only while a task runs, while it listens, and for the
+  moments a reply or a pointed-at place is on screen.
 - **Keys** live in Windows Credential Manager and reach only the brain this
   app starts, through its environment. Settings are in
   `%APPDATA%\Freefall\settings.json` and never hold a key.
@@ -39,8 +45,7 @@ clients (1.95), and its Linux crates pin another `zbus` than the Linux client.
 
 ## Not ported from the Mac app
 
-Live mode, saved routines, memory, per-app notes, the ChatGPT plan sign-in,
-history across restarts, the in-app updater, drawings that follow a moving
+Live mode, saved routines, memory, per-app notes, history across restarts, the in-app updater, drawings that follow a moving
 window or close on a click, and Drive for a single step of a Background task.
 
 ## Build, run, test

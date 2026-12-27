@@ -83,6 +83,9 @@ pub struct Pose {
 
 #[derive(Debug, Clone)]
 pub struct Buddy {
+    /// The user's setting.
+    pub enabled: bool,
+    /// On screen now.
     pub visible: bool,
     /// Windows' "animation effects" are off: no flights, no shimmer, no fades.
     pub still: bool,
@@ -140,7 +143,8 @@ pub struct BubbleLook {
 impl Buddy {
     pub fn new(pointer: Pt, now: f64, still: bool) -> Buddy {
         Buddy {
-            visible: true,
+            enabled: true,
+            visible: false,
             still,
             state: BuddyState::Idle,
             pose: Pose {
@@ -177,17 +181,26 @@ impl Buddy {
         self.raised += 1;
     }
 
-    pub fn show(&mut self, on: bool, pointer: Pt, now: f64) {
-        if on && !self.visible {
-            // Back at the pointer, not flying in from where it was hidden.
+    /// The user's setting. On, it still shows only while it has something
+    /// to show (`busy`).
+    pub fn enable(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
             self.stop_moving();
             self.point_label.clear();
-            self.pose.tip = pointer;
-            self.settled = false;
-            self.active = now;
-            self.raised += 1;
+            self.visible = false;
         }
-        self.visible = on;
+    }
+
+    /// Whether there is a reason to be on screen: a task or the microphone
+    /// (any state but idle), something being said, or something pointed at.
+    /// At rest the pointer is the user's alone.
+    fn busy(&self) -> bool {
+        self.state != BuddyState::Idle
+            || self.bubble.is_some()
+            || self.flight.is_some()
+            || self.trace.is_some()
+            || self.hold.is_some()
     }
 
     pub fn say(&mut self, text: &str, now: f64) {
@@ -223,6 +236,7 @@ impl Buddy {
         self.point_label = label.trim().to_string();
         self.raised += 1;
         if self.still || !self.visible {
+            self.active = now;
             self.pose.tip = to;
             self.hold = Some(now + POINT_HOLD);
             return;
@@ -283,6 +297,16 @@ impl Buddy {
         if self.bubble.as_ref().is_some_and(|b| t >= b.gone()) {
             self.bubble = None;
         }
+        if self.enabled && !self.visible && self.busy() {
+            self.visible = true;
+            self.active = t;
+            self.raised += 1;
+            if self.flight.is_none() && self.hold.is_none() {
+                // Beside the pointer, not flying in from where it last was.
+                self.velocity = Pt::default();
+                self.pose.tip = Self::rest(pointer, screens);
+            }
+        }
         if self.ripple.is_some_and(|(_, at)| t - at > BURST) {
             self.ripple = None;
         }
@@ -325,6 +349,12 @@ impl Buddy {
             self.point_label.clear();
         }
         self.settled = true;
+        if self.visible && !self.busy() {
+            self.stop_moving();
+            self.point_label.clear();
+            self.ripple = None;
+            self.visible = false;
+        }
         if self.follows(t) {
             let goal = Self::rest(pointer, screens);
             self.follow(goal, dt, screen_at(screens, pointer).scale);
@@ -538,8 +568,10 @@ mod tests {
 
     const HERE: Pt = pt(800.0, 400.0);
 
+    /// On screen and following the pointer: a paused task.
     fn buddy() -> Buddy {
         let mut b = Buddy::new(HERE, 0.0, false);
+        b.set_state(BuddyState::Paused, 0.0);
         run(&mut b, 0.0, 3.0, HERE);
         b
     }
@@ -594,7 +626,7 @@ mod tests {
         assert_eq!(b.pose.tip, pt(-1000.0, 200.0));
         run(&mut b, 8.0, 13.0, HERE);
         assert_eq!(b.pose.tip, pt(824.0, 420.0));
-        assert!(b.pill(13.0, &two_screens(), &Fake).is_none());
+        assert_eq!(b.pill(13.0, &two_screens(), &Fake).unwrap().text, "Paused");
         // Off every display or not a number: never out of sight.
         b.fly_to(pt(1e12, 5.0), "", &two_screens(), 13.0);
         run(&mut b, 13.0, 15.0, HERE);
@@ -606,6 +638,7 @@ mod tests {
     #[test]
     fn with_animation_off_it_jumps_and_nothing_moves() {
         let mut b = Buddy::new(HERE, 0.0, true);
+        b.set_state(BuddyState::Paused, 0.0);
         b.step(0.0, HERE, &two_screens());
         assert_eq!((b.pose.tip, b.next(0.0)), (pt(824.0, 420.0), Next::Never));
         b.fly_to(pt(50.0, 60.0), "x", &two_screens(), 1.0);
@@ -623,6 +656,7 @@ mod tests {
         let mut b = buddy();
         for s in [BuddyState::Done, BuddyState::Error] {
             b.set_state(s, 20.0);
+            b.step(20.1, HERE, &two_screens());
             assert_eq!(b.next(20.1), Next::Frame);
             b.step(23.9, HERE, &two_screens());
             assert_eq!(b.state, s);
@@ -693,15 +727,55 @@ mod tests {
     }
 
     #[test]
-    fn hidden_it_shows_nothing_and_comes_back_at_the_pointer() {
-        let mut b = buddy();
-        b.show(false, HERE, 3.0);
+    fn it_is_on_screen_only_while_there_is_something_to_show() {
+        let mut b = Buddy::new(HERE, 0.0, false);
+        run(&mut b, 0.0, 1.0, HERE);
+        assert!(
+            !b.visible && b.next(1.0) == Next::Never,
+            "at rest there is nothing by the pointer"
+        );
+
+        // A task: it appears beside the pointer, stays, and goes after the result.
+        b.set_state(BuddyState::Thinking, 1.0);
+        run(&mut b, 1.0, 1.1, HERE);
+        assert!(b.visible && b.pose.tip.distance(pt(824.0, 420.0)) < 1.0);
+        run(&mut b, 1.1, 60.0, HERE);
+        assert!(b.visible, "as long as the task takes");
+        b.set_state(BuddyState::Done, 60.0);
+        run(&mut b, 60.0, 63.5, HERE);
+        assert!(b.visible, "the result shows for a moment");
+        run(&mut b, 63.5, 64.5, HERE);
+        assert!(!b.visible && b.next(64.5) == Next::Never);
+
+        // A stop: gone at once.
+        b.set_state(BuddyState::Working, 70.0);
+        run(&mut b, 70.0, 71.0, HERE);
+        b.let_go();
+        b.set_state(BuddyState::Idle, 71.0);
+        run(&mut b, 71.0, 71.1, HERE);
+        assert!(!b.visible);
+
+        // A reply at the end of a task stays until it was readable.
+        b.say("It is on the left.", 80.0);
+        run(&mut b, 80.0, 81.0, HERE);
+        assert!(b.visible);
+        run(&mut b, 81.0, 110.0, HERE);
+        assert!(!b.visible);
+    }
+
+    #[test]
+    fn turned_off_it_never_shows() {
+        let mut b = Buddy::new(HERE, 0.0, false);
+        b.enable(false);
         b.set_state(BuddyState::Thinking, 3.0);
         b.say("hello", 3.0);
-        assert_eq!(b.next(3.0), Next::Never);
-        assert!(b.pill(3.0, &two_screens(), &Fake).is_none() && b.bubble(4.0, &two_screens(), &Fake).is_none());
-        b.show(true, pt(5.0, 5.0), 4.0);
-        assert_eq!(b.pose.tip, pt(5.0, 5.0));
+        b.fly_to(pt(5.0, 5.0), "here", &two_screens(), 3.0);
+        run(&mut b, 3.0, 3.2, HERE);
+        assert!(!b.visible && b.next(3.2) == Next::Never);
+        assert!(b.pill(3.2, &two_screens(), &Fake).is_none() && b.bubble(3.2, &two_screens(), &Fake).is_none());
+        b.enable(true);
+        run(&mut b, 3.2, 3.3, HERE);
+        assert!(b.visible, "back on while the task still runs");
     }
 
     #[test]
