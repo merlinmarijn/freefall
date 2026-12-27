@@ -274,6 +274,11 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
+    fn focused_password(&mut self) -> Option<bool> {
+        // SAFETY: reads one flag of the focused element on this thread's UIA client.
+        unsafe { self.uia.GetFocusedElement().ok()?.CurrentIsPassword().ok() }.map(|b| b.as_bool())
+    }
+
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {
         let start = probe::memo_start_time();
         let found = uia::locate(&self.last, element, &start, target)

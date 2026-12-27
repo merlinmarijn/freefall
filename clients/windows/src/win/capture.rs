@@ -456,6 +456,10 @@ impl Capture for WinCapture {
         self.refresh_layout();
     }
 
+    fn idle(&mut self) {
+        self.streams.clear();
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
         // Per-monitor DPI aware: points are physical pixels on Windows.
         self.monitors

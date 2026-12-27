@@ -1,7 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
-use crate::plan::PlannedEvent;
+use crate::plan::{Mapping, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
@@ -44,6 +44,9 @@ pub trait Capture {
     /// Windows: Windows.Graphics.Capture (per window in Private mode).
     /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
+    /// No frame is needed until the next task: close whatever is open, so
+    /// the system stops showing the screen as shared. `grab` opens it again.
+    fn idle(&mut self) {}
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -61,6 +64,37 @@ pub trait Accessibility {
     /// Act on an element without the pointer (invoke, focus, set value).
     /// Returns the `observed.via` value: ax-press, ax-focus, ax-insert, ax-value.
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
+    /// Whether the element with keyboard focus, in any app, is a password
+    /// field: asked before keys go out in a full-screen Drive session, which
+    /// binds no target. Reads that one flag, never a name or a value. None
+    /// (the default): unknown, and the session counts it as a password field.
+    fn focused_password(&mut self) -> Option<bool> {
+        None
+    }
+}
+
+/// What a client with a window adds to the session: drawings and opening
+/// apps. A headless client has none, and refuses both as before.
+pub trait Host {
+    /// Whether [`Host::draw`] handles this line (`point`, `box`, `clear`...).
+    fn draws(&self, line: &str) -> bool;
+    /// Show one drawing line. Never posts input, so it runs in every mode.
+    /// `mapping` is that of the frame the line names; `element` the rect of
+    /// its `#N` and `secure` those of the known password fields, in pixels
+    /// of that frame. Err is a client error such as `draw_limit`.
+    fn draw(
+        &mut self,
+        line: &str,
+        mapping: Option<Mapping>,
+        element: Option<[f64; 4]>,
+        secure: &[[f64; 4]],
+    ) -> Result<(), String>;
+    /// The session is about to act, or in dry-run to plan, at this global
+    /// point: a companion can show where.
+    fn acting_at(&mut self, _x: f64, _y: f64) {}
+    /// Open an installed app or a known folder by name (Drive, or Background
+    /// for the bound app). Returns the name of what was opened.
+    fn open(&mut self, name: &str) -> Result<String, String>;
 }
 
 pub trait Input {

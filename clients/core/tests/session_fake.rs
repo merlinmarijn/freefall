@@ -1718,3 +1718,160 @@ fn a_target_hidden_from_the_first_capture_is_reported_too() {
         "the window is minimized or on another desktop"
     );
 }
+
+// ------------------------------------------------------- a client with a window
+
+#[derive(Default)]
+struct HostLog {
+    drawn: Vec<(String, Option<[f64; 4]>, usize)>,
+    opened: Vec<String>,
+}
+
+struct FakeHost(std::rc::Rc<std::cell::RefCell<HostLog>>);
+
+impl freefall_client_core::backend::Host for FakeHost {
+    fn draws(&self, line: &str) -> bool {
+        line.starts_with("point") || line.starts_with("box")
+    }
+    fn draw(
+        &mut self,
+        line: &str,
+        _mapping: Option<freefall_client_core::plan::Mapping>,
+        element: Option<[f64; 4]>,
+        secure: &[[f64; 4]],
+    ) -> Result<(), String> {
+        if line.contains("@full") {
+            return Err("draw_limit".into());
+        }
+        self.0.borrow_mut().drawn.push((line.into(), element, secure.len()));
+        Ok(())
+    }
+    fn open(&mut self, name: &str) -> Result<String, String> {
+        self.0.borrow_mut().opened.push(name.into());
+        Ok(name.into())
+    }
+}
+
+fn ask(brain: &mut Brain, c: &mut Client<MemTransport>, id: &str) {
+    let ask = json!({"confirm_id": id, "summary": "press return (send)", "countdown_s": 60});
+    brain.say("confirm.request", ask);
+    c.pump(T).unwrap();
+}
+
+#[test]
+fn an_asking_client_sends_only_the_users_own_answer_once() {
+    let (mut c, mut brain, _h) = session_with(Mode::DryRun, false, |cfg| cfg.confirm = ConfirmPolicy::Ask);
+    ask(&mut brain, &mut c, "k_1");
+    assert!(brain.idle(), "nothing is answered before the user does");
+    assert!(
+        !c.answer_confirm("k_other", true).unwrap(),
+        "an unknown id approves nothing"
+    );
+    assert!(brain.idle());
+    assert!(c.answer_confirm("k_1", true).unwrap());
+    assert_eq!(
+        brain.expect("confirm.reply"),
+        json!({"confirm_id": "k_1", "approved": true})
+    );
+    assert!(!c.answer_confirm("k_1", true).unwrap(), "answered already");
+    assert!(brain.idle());
+}
+
+#[test]
+fn a_stop_or_the_end_of_the_task_closes_an_open_question() {
+    let (mut c, mut brain, _h) = session_with(Mode::DryRun, false, |cfg| cfg.confirm = ConfirmPolicy::Ask);
+    ask(&mut brain, &mut c, "k_1");
+    brain.say("computer.label.updated", json!({"label": "Listening"}));
+    c.pump(T).unwrap();
+    assert!(!c.answer_confirm("k_1", true).unwrap());
+
+    ask(&mut brain, &mut c, "k_2");
+    c.stop_all().unwrap();
+    assert_eq!(brain.expect("computer.input.nack")["scope"], "escape");
+    assert!(!c.answer_confirm("k_2", true).unwrap());
+    // Asked while stopped: a no at once.
+    ask(&mut brain, &mut c, "k_3");
+    assert_eq!(brain.expect("confirm.reply")["approved"], false);
+}
+
+#[test]
+fn the_stop_button_refuses_commands_until_the_next_request() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    c.stop_all().unwrap();
+    assert!(c.stopped());
+    brain.expect("computer.input.nack");
+    let click = json!([{"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1}]);
+    assert_eq!(command(&mut brain, &mut c, click.clone())[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+    c.resume();
+    assert_eq!(command(&mut brain, &mut c, click)[0]["ok"], true);
+    assert!(!h.posted.borrow().is_empty());
+}
+
+#[test]
+fn full_screen_drive_asks_before_typing_when_the_focus_is_or_may_be_a_password_field() {
+    for (password, runs) in [(Some(false), true), (Some(true), false), (None, false)] {
+        let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+        *h.focused_password.borrow_mut() = password;
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect("media.frame.meta");
+        let typed = json!([{"cmd_id": "c_1", "line": "type \"hi\"", "frame_seq": 1}]);
+        let result = &command(&mut brain, &mut c, typed)[0];
+        assert_eq!(result["ok"], runs, "{password:?}: {result}");
+        if !runs {
+            assert_eq!(result["error"], "secure_field");
+            assert!(h.posted.borrow().is_empty());
+        }
+    }
+}
+
+#[test]
+fn drawings_and_apps_go_to_the_host_and_never_post_input() {
+    let log = std::rc::Rc::new(std::cell::RefCell::new(HostLog::default()));
+    let host = |c: &mut Client<MemTransport>| c.set_host(Box::new(FakeHost(log.clone())));
+
+    let (mut c, mut brain, h) = session(Mode::Guide, true);
+    host(&mut c);
+    h.tree.borrow_mut().push(button("Save", [20, 30, 80, 24], true));
+    assert!(c.capture_once().unwrap());
+    while !brain.idle() {}
+    let cmds = json!([
+        {"cmd_id": "c_1", "line": "point #1 \"Save\"", "frame_seq": 1, "element": {"table": "t1", "n": 1}},
+        {"cmd_id": "c_2", "line": "box 1 2 3 4 @full", "frame_seq": 1},
+        {"cmd_id": "c_3", "line": "click 10 10", "frame_seq": 1},
+    ]);
+    let results = command(&mut brain, &mut c, cmds);
+    assert_eq!(results[0]["observed"]["via"], "overlay");
+    assert_eq!(results[1]["error"], "draw_limit");
+    assert_eq!(results[2]["ok"], false, "guide never acts");
+    assert_eq!(log.borrow().drawn[0].1, Some([20.0, 30.0, 80.0, 24.0]));
+    assert!(h.posted.borrow().is_empty());
+
+    let open = json!([{"cmd_id": "c_4", "line": "open \"Notepad\""}]);
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    host(&mut c);
+    assert_eq!(
+        command(&mut brain, &mut c, open.clone())[0]["observed"]["via"],
+        "dry-run"
+    );
+    assert!(log.borrow().opened.is_empty(), "dry run opens nothing");
+    let (mut c, mut brain, _h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    host(&mut c);
+    assert_eq!(command(&mut brain, &mut c, open)[0]["ok"], true);
+    assert_eq!(log.borrow().opened, ["Notepad"]);
+}
+
+#[test]
+fn push_to_talk_sends_audio_frames_then_the_end() {
+    let (mut c, mut brain, _h) = session(Mode::DryRun, false);
+    c.send_audio(&[0, 1, 2, 3]).unwrap();
+    c.send_audio(&[4, 5]).unwrap();
+    c.end_audio().unwrap();
+    assert_eq!(brain.expect("media")["kind"], 2);
+    assert_eq!(brain.expect("media")["seq"], 2);
+    brain.expect("input.audio.end");
+}

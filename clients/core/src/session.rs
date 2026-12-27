@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::backend::{AxAction, Backends};
+use crate::backend::{AxAction, Backends, Host};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::owner;
@@ -230,6 +230,11 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Drawings and app opening, from a client with a window.
+    host: Option<Box<dyn Host>>,
+    /// Confirmations waiting for the user (`ConfirmPolicy::Ask`).
+    confirms: Vec<String>,
+    audio_seq: u32,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -276,7 +281,90 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            host: None,
+            confirms: Vec::new(),
+            audio_seq: 0,
         }
+    }
+
+    /// Before `start`: it advertises the `draw` capability for this host.
+    pub fn set_host(&mut self, host: Box<dyn Host>) {
+        self.host = Some(host);
+    }
+
+    /// The user's answer to a confirmation (`ConfirmPolicy::Ask`). An id that
+    /// is not open is ignored: a card left on screen after its task ended
+    /// approves nothing. Returns whether the answer was sent.
+    pub fn answer_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<bool, String> {
+        let Some(i) = self.confirms.iter().position(|c| c == confirm_id) else {
+            return Ok(false);
+        };
+        self.confirms.remove(i);
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved: approved && !self.stopped,
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Between tasks: let go of the screen and of the input monitor.
+    pub fn idle(&mut self) {
+        self.b.capture.idle();
+        self.monitor = None;
+    }
+
+    /// Whether an input monitor is set (`set_user_monitor`).
+    pub fn has_monitor(&self) -> bool {
+        self.monitor.is_some()
+    }
+
+    /// Where a pointer or element line acts, in global points, for a pointer
+    /// shown on screen. None: the line has no place, or its frame is gone.
+    fn place_of(&self, c: &WireCommand) -> Option<(f64, f64)> {
+        let seq = c.frame_seq.or(c.seq);
+        let m = seq
+            .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq))
+            .or(self.frames.back())
+            .map(|(_, m)| *m)?;
+        let (x, y) = match (&c.element, lines::parse(&c.line).ok()?.point()) {
+            (Some(r), _) => {
+                let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table)?;
+                let e = table.iter().find(|e| e.n == Some(r.n))?;
+                (e.x + e.w / 2, e.y + e.h / 2)
+            }
+            (None, Some(p)) => p,
+            (None, None) => return None,
+        };
+        m.to_global(x, y).ok()
+    }
+
+    /// Push to talk: PCM16 mono 24 kHz while the user holds the keys.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq += 1;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
+    }
+
+    /// The keys are up: the brain transcribes what it got and starts.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// The Stop button: the same as Esc twice.
+    pub fn stop_all(&mut self) -> Result<(), String> {
+        self.arbiter.kill.trigger("stop button");
+        self.halt(Decision::KillAll)?;
+        Ok(())
+    }
+
+    /// Accept work again after a stop, on the user's next request. A client
+    /// with a window keeps its session; a headless run ends instead.
+    pub fn resume(&mut self) {
+        self.arbiter.kill.reset();
+        self.stopped = false;
     }
 
     /// Read the brain socket for up to `timeout` without acting on anything:
@@ -305,14 +393,14 @@ impl<T: Transport> Client<T> {
     }
 
     fn record_action(&mut self) {
-        if self.cfg.mode == Mode::Background {
+        if !self.cfg.mode.posts_nothing() {
             self.background_actions = self.background_actions.saturating_add(1);
         }
     }
 
     /// Successful Background actions since the last call, including those
     /// before a refusal (public #549: each gets a fresh frame).
-    pub(crate) fn take_background_actions(&mut self) -> u8 {
+    pub fn take_background_actions(&mut self) -> u8 {
         std::mem::take(&mut self.background_actions)
     }
 
@@ -339,6 +427,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.host.is_some() {
+            capabilities.push("draw".into());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -580,6 +671,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
+                    self.confirms.clear();
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
@@ -591,6 +683,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                self.confirms.push(r.confirm_id.clone());
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -695,12 +790,20 @@ impl<T: Transport> Client<T> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
         }
+        if self.host.as_ref().is_some_and(|h| h.draws(&c.line)) {
+            return self.draw(c);
+        }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
+        if let Some((x, y)) = self.place_of(c)
+            && let Some(host) = &mut self.host
+        {
+            host.acting_at(x, y);
+        }
         if line.is_element() {
             return self.run_element(c, &line);
         }
@@ -778,6 +881,44 @@ impl<T: Transport> Client<T> {
         Ok(json!({ "via": via }))
     }
 
+    /// A drawing line goes to the host with the frame and the element it
+    /// names. It posts nothing, so every mode allows it.
+    fn draw(&mut self, c: &WireCommand) -> Result<Value, String> {
+        let rect = |e: &AxElement| [e.x as f64, e.y as f64, e.w as f64, e.h as f64];
+        let mapping = c
+            .frame_seq
+            .or(c.seq)
+            .and_then(|seq| self.frames.iter().find(|(s, _)| *s == seq))
+            .map(|(_, m)| *m);
+        let element = match &c.element {
+            Some(r) => {
+                let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+                Some(
+                    table
+                        .iter()
+                        .find(|e| e.n == Some(r.n))
+                        .map(rect)
+                        .ok_or("stale_target")?,
+                )
+            }
+            None => None,
+        };
+        let secure: Vec<[f64; 4]> = self
+            .tables
+            .back()
+            .map(|(_, table)| {
+                table
+                    .iter()
+                    .filter(|e| e.role == privacy::SECURE_ROLE)
+                    .map(rect)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let host = self.host.as_mut().expect("checked by the caller");
+        host.draw(&c.line, mapping, element, &secure)?;
+        Ok(json!({ "via": "overlay" }))
+    }
+
     fn post(
         &mut self,
         cmd_id: &str,
@@ -809,14 +950,15 @@ impl<T: Transport> Client<T> {
     /// click landed in one. Reads roles, frames and focus only (no value).
     /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
     /// to read it for counts as a password field. Without a target nothing
-    /// is read (no other app's tree): Background needs a target, and this
-    /// client refuses Drive, so it counts as one too.
+    /// is read (no other app's tree) but, in Drive, whether the focused
+    /// element is a password field.
     fn types_into_secure(&mut self) -> bool {
         if self.secure_focus {
             return true;
         }
         let Some(target) = self.binding() else {
-            return true;
+            // Full-screen Drive: only the focused element's password flag.
+            return self.cfg.mode != Mode::Drive || self.b.ax.focused_password().unwrap_or(true);
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -887,7 +1029,7 @@ impl<T: Transport> Client<T> {
     /// `open "name"`: no input events. A session with a target app opens only
     /// that app (`Notepad` is `notepad.exe`). Dry-run plans it; the clients
     /// have no launcher yet, so acting says so instead of acknowledging it.
-    fn open(&self, name: &str) -> Result<Value, String> {
+    fn open(&mut self, name: &str) -> Result<Value, String> {
         let app = |s: &str| s.trim().to_lowercase().trim_end_matches(".exe").to_string();
         if let CaptureScope::Private { name: target, .. } = &self.cfg.scope
             && app(name) != app(target)
@@ -897,7 +1039,12 @@ impl<T: Transport> Client<T> {
         if self.cfg.mode == Mode::DryRun {
             return Ok(json!({ "via": "dry-run", "planned": ["open"] }));
         }
-        Err("bad_command: this client cannot open apps or folders yet".into())
+        let Some(host) = &mut self.host else {
+            return Err("bad_command: this client cannot open apps or folders yet".into());
+        };
+        let opened = host.open(name)?;
+        self.record_action();
+        Ok(json!({ "via": "noop", "opened": opened }))
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
@@ -1009,6 +1156,12 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
+        self.halt(d)
+    }
+
+    /// Carry out a decision: let go of everything, drop what is queued and
+    /// tell the brain.
+    fn halt(&mut self, d: Decision) -> Result<Decision, String> {
         let scope = match d {
             Decision::Ignore => return Ok(d),
             Decision::Interrupt => NackScope::UserInput,
@@ -1019,6 +1172,7 @@ impl<T: Transport> Client<T> {
         };
         let released = self.release_input();
         self.wake = None;
+        self.confirms.clear(); // a stop is a no to whatever was asked
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         let at = self.now();
         self.finished.extend(cmd_ids.iter().map(|id| CommandResult {

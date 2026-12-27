@@ -20,7 +20,14 @@ features = [
     "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+# Only the tests write speech to a file; the app never does.
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "=0.62.2"
+features = ["Win32_Media_Audio"]
