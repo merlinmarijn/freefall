@@ -1,0 +1,51 @@
+[workspace]
+resolver = "3"
+members = ["crates/overlay", "crates/voice", "crates/platform"]
+
+[workspace.package]
+version = "0.3.2"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[package]
+name = "freefall-windows-app"
+description = "Freefall for Windows: the desktop app (window, tray, companion overlay, push to talk)"
+version.workspace = true
+edition.workspace = true
+# eframe needs a newer compiler than the headless clients.
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "Freefall"
+path = "src/main.rs"
+
+[dependencies]
+freefall-client-core = { path = "../core" }
+freefall-app-overlay = { path = "crates/overlay" }
+freefall-app-platform = { path = "crates/platform" }
+freefall-app-voice = { path = "crates/voice" }
+freefall-windows = { path = "../windows" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+tray-icon = { version = "=0.28.0", default-features = false }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
