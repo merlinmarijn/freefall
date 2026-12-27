@@ -384,6 +384,11 @@ pub struct SessionCreated {
     /// The brain's speech-to-text spec. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stt: Option<String>,
+    /// No frame or app text leaves this computer: only the brain knows, since
+    /// its config file may send a local model's name to another machine.
+    /// Absent from older brains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_local: Option<bool>,
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,

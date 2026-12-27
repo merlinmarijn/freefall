@@ -3,9 +3,9 @@
 The v0.2.0 MSI had no setup screens and no Start menu entry: it copied files
 to Program Files and added bin\\ to PATH, so to a new user it looked like
 nothing happened. The installer now shows the license, its progress and a
-last page that names the install folder; a Start menu entry starts the brain
-and asks for tasks through a cmd launcher (no new program); and Apps and
-features lists Freefall. The CI and release msi jobs install the built MSI,
+last page that names the install folder; the Start menu entry is the desktop
+app (app\\Freefall.exe; freefall.cmd still runs Freefall in a console); and
+Apps and features lists Freefall. The CI and release msi jobs install the built MSI,
 check all of that and remove it (check-msi.ps1). These tests read the files;
 the MSI is built and installed on Windows in CI.
 """
@@ -45,14 +45,22 @@ def test_the_package_keeps_its_identity():
     assert pkg.find(f"{W}MajorUpgrade") is not None
 
 
-def test_a_start_menu_entry_runs_the_launcher():
+def test_the_start_menu_entry_is_the_desktop_app():
     pkg = wxs().find(f"{W}Package")
     menu = [d for d in pkg.findall(f"{W}StandardDirectory") if d.get("Id") == "ProgramMenuFolder"]
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
     (link,) = comp.findall(f"{W}Shortcut")
-    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]freefall.cmd"
+    assert link.get("Name") == "Freefall" and link.get("Target") == "[INSTALLFOLDER]app\\Freefall.exe"
     assert link.get("WorkingDirectory") == "INSTALLFOLDER"
+    # Its icon and the one in Apps and features are the app's.
+    icon = pkg.find(f"{W}Icon")
+    assert icon.get("Id") == link.get("Icon") and icon.get("Id").endswith(".exe"), "the target's extension"
+    assert icon.get("SourceFile") == "$(var.AppIcon)" and '-d "AppIcon=$AppIcon"' in SCRIPT
+    assert '"clients\\windows-app\\packaging\\freefall.ico"' in SCRIPT
+    assert (ROOT / "clients/windows-app/packaging/freefall.ico").read_bytes()[:4] == b"\0\0\1\0"
+    props = {p.get("Id"): p.get("Value") for p in pkg.findall(f"{W}Property")}
+    assert props["ARPPRODUCTICON"] == icon.get("Id")
     key = comp.find(f"{W}RegistryValue")
     assert key.get("KeyPath") == "yes" and key.get("Root") == "HKCU"  # ICE43
     feature = pkg.find(f"{W}Feature")
@@ -74,8 +82,12 @@ def test_the_installer_has_pages_and_says_where_freefall_went():
 def test_apps_and_features_lists_it_with_links_and_no_modify():
     pkg = wxs().find(f"{W}Package")
     props = {p.get("Id"): p.get("Value") for p in pkg.findall(f"{W}Property")}
-    assert props["ARPURLINFOABOUT"].startswith("https://github.com/")
-    assert props["ARPHELPLINK"].startswith("https://github.com/")
+    assert props["ARPURLINFOABOUT"] == "https://github.com/merlinmarijn/freefall"
+    assert props["ARPHELPLINK"] == "https://github.com/merlinmarijn/freefall/issues"
+    # Keys and settings stay after an uninstall; the entry says where they are.
+    assert "%APPDATA%\\Freefall" in props["ARPCOMMENTS"] and "Credential Manager" in props["ARPCOMMENTS"]
+    # A running Freefall is closed through the Restart Manager, by the files it holds.
+    assert props["MSIRMSHUTDOWN"] == "1" and "MSIRESTARTMANAGERCONTROL" not in props
     # No Modify button: WixUI_Minimal sets ARPNOMODIFY=1 (and so must not be
     # set here, see below); check-msi.ps1 sees the result on Windows.
     assert pkg.find(f"{UI}WixUI").get("Id") == "WixUI_Minimal"
@@ -145,7 +157,8 @@ def test_freefall_wxs_defines_nothing_wixui_minimal_defines():
     # SetProperty is a custom action named Set<Id>; the property it sets is not defined.
     clashes = {kind: ours[kind] & WIXUI_MINIMAL_502[kind] for kind in ours}
     assert not any(clashes.values()), clashes
-    assert ours["Property"] == {"ARPURLINFOABOUT", "ARPHELPLINK"}, "the check sees our properties"
+    links = {"ARPURLINFOABOUT", "ARPHELPLINK", "ARPCOMMENTS", "ARPPRODUCTICON", "MSIRMSHUTDOWN"}
+    assert ours["Property"] == links, "the check sees our properties"
 
 
 def test_the_build_pins_the_ui_extension_and_passes_the_license():
@@ -155,10 +168,13 @@ def test_the_build_pins_the_ui_extension_and_passes_the_license():
     assert "{\\rtf1\\ansi" in SCRIPT and ".Replace('{', '\\{').Replace('}', '\\}')" in SCRIPT
 
 
-def test_no_new_program_ships_for_the_start_menu():
-    # The only program the build copies in is the client; cmd.exe runs the launchers.
+def test_only_the_client_goes_in_bin_and_only_the_app_in_app():
+    # bin\\ is on PATH: the desktop app has the freefall command's name and stays out of it.
     copied = re.findall(r"Copy-Item -LiteralPath (\S+) -Destination \(Join-Path \$Stage \"bin\"\)", SCRIPT)
     assert copied == ["$Client[0]"], "only the client executable Cargo reported (public #455)"
+    assert 'Copy-Item -LiteralPath $App[0] -Destination (Join-Path $Stage "app\\Freefall.exe")' in SCRIPT
+    # Its cargo home is looked for too, like the client's.
+    assert '@(Get-ChildItem -LiteralPath (Join-Path $Stage "app") -Recurse -File)' in SCRIPT
     assert not re.findall(r"Copy-Item -LiteralPath \(Join-Path [^)]*\"[^\"]+\.exe\"\)", SCRIPT)
     assert 'foreach ($Launcher in @("freefall.cmd", "freefall-brain.cmd", "bin\\freefall-brain.cmd"))' in SCRIPT
     assert '($Text -replace "`r?`n", "`r`n")' in SCRIPT, "launchers are written with CRLF"
@@ -328,6 +344,9 @@ def test_ci_and_release_install_check_and_remove_the_msi():
         'DisplayName -ceq "Freefall"',
         "Start Menu\\Programs\\Freefall.lnk",
         'Join-Path $InstallDir "freefall.cmd"',
+        'Join-Path $InstallDir "app\\Freefall.exe"',
+        "Freefall.exe still runs after uninstall",
+        "uninstalling removed the user's settings folder",
         "/qn",
         "/l*v",
         "-notin @(0, 3010, 1641)",

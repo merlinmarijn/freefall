@@ -66,9 +66,11 @@ pub trait Accessibility {
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String>;
     /// Whether the element with keyboard focus, in any app, is a password
     /// field: asked before keys go out in a full-screen Drive session, which
-    /// binds no target. Reads that one flag, never a name or a value. None
-    /// (the default): unknown, and the session counts it as a password field.
-    fn focused_password(&mut self) -> Option<bool> {
+    /// binds no target. `clicked`: the global point last clicked, whose
+    /// element counts too, since focus may still be on its way there. Reads
+    /// that one flag, never a name or a value. None (the default): unknown,
+    /// and the session counts it as a password field.
+    fn focused_password(&mut self, _clicked: Option<(f64, f64)>) -> Option<bool> {
         None
     }
 }

@@ -1,7 +1,7 @@
 # The merge gate. Every pull request and every push to main runs the same
 # checks as `make ci` (CONTRIBUTING.md), one job per part, so each job name is
-# a short, stable required check: lint, schema, python-*, rust-*, linux-e2e,
-# swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
+# a short, stable required check: lint, schema, python-*, rust-*, windows-app,
+# linux-e2e, swift, install, gitleaks, audit, workflows, leak-scan, dependency-review.
 # Read-only token, no secrets, no pull_request_target, actions pinned by commit.
 name: CI
 
@@ -146,6 +146,37 @@ jobs:
             echo "== $t"
             e2e --exact "$t" --test-threads=1 --nocapture
           done
+
+  # The desktop app for Windows: a cargo workspace of its own (its windowing
+  # libraries need nothing on the other systems), so not part of rust-*.
+  windows-app:
+    name: windows-app
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: clients/windows-app
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned)
+        run: rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
+      # Compiled dependencies, for this lock file and compiler only. The msi
+      # and release jobs build what ships from scratch, without a cache.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            clients/windows-app/target
+          key: windows-app-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('clients/windows-app/Cargo.lock') }}
+      - name: Format, Clippy (warnings are errors) and tests
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo fmt --all --check
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --workspace --all-targets -- -D warnings
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --workspace
 
   # The Linux client's real backends against a virtual display, and the
   # AppImage build (never uploaded). Linux only, so no make target.
@@ -308,7 +339,7 @@ jobs:
   msi:
     name: msi
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -329,7 +360,7 @@ jobs:
         run: |
           $msi = @(Get-ChildItem clients/windows/packaging/out -Filter "Freefall-*-x64.msi")
           if ($msi.Count -ne 1) { throw "expected one built MSI, found $($msi.Count)" }
-          # What the package ships: launchers, Start menu entry, PATH, setup pages.
+          # What the package ships: the app, launchers, Start menu entry, PATH, setup pages.
           python -I scripts/ci/check_msi.py tables $msi[0].FullName
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }
           clients/windows/packaging/check-msi.ps1 -Msi $msi[0].FullName

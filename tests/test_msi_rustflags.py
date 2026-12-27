@@ -27,6 +27,7 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
     client = tmp_path / "clients/target/release/freefall-windows.exe"
     client.parent.mkdir(parents=True)
     client.write_bytes(pe(["KERNEL32.dll"]))  # a client the import check passes
+    client.with_name("Freefall.exe").write_bytes(pe(["KERNEL32.dll"]))
     env = dict(os.environ, CARGO_OUTCOME=outcome)
     if original is None:
         env.pop("RUSTFLAGS", None)
@@ -40,8 +41,9 @@ def test_msi_restores_rustflags(tmp_path, original, outcome):
         $global:observed = $env:RUSTFLAGS
         if ($env:CARGO_OUTCOME -eq 'throw') { throw 'cannot start cargo' }
         $global:LASTEXITCODE = if ($env:CARGO_OUTCOME -eq 'failure') { 1 } else { 0 }
-        $exe = Join-Path (Get-Location) 'clients\target\release\freefall-windows.exe'
-        @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
+        $name = $args[[array]::IndexOf($args, '--bin') + 1]
+        $exe = Join-Path (Get-Location) "clients\target\release\$name.exe"
+        @{ reason = 'compiler-artifact'; target = @{ name = $name }; executable = $exe } |
             ConvertTo-Json -Compress
     }
     function Invoke-WebRequest { throw 'stopped before download' }

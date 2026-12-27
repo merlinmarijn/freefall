@@ -5,7 +5,7 @@
 //! before the user accepted who receives it, Dry-run by default, frames and
 //! input hooks only while a task runs, Esc twice stops everything.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::os::windows::process::CommandExt;
@@ -30,7 +30,7 @@ use freefall_client_core::{Client, ClientConfig, disclosure};
 use freefall_windows::brain::{self, StartedBrain};
 use freefall_windows::win;
 
-use crate::guard::OwnWindowGuard;
+use crate::guard::{self, OwnWindowGuard};
 use crate::providers;
 use crate::state::{self, Confirm, Connection, Outcome, Shared, Step};
 
@@ -86,6 +86,8 @@ pub struct Options {
     pub fake: bool,
     /// Where accepted recipients are kept.
     pub consent_file: Option<PathBuf>,
+    /// Tests: more environment for the brain.
+    pub brain_env: Vec<(String, String)>,
 }
 
 pub struct Engine {
@@ -134,8 +136,13 @@ impl Drop for Engine {
     /// Stops the task, lets go of held keys and ends the brain.
     fn drop(&mut self) {
         let _ = self.tx.send(Cmd::Quit);
+        // A brain that is still starting is not waited for: it ends by
+        // itself when this process does (its stdin closes).
+        let start = Instant::now();
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            while !t.is_finished() && start.elapsed() < Duration::from_secs(8) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
@@ -230,6 +237,9 @@ fn free_addr() -> Result<SocketAddr, String> {
 
 /// A running task: when the next frame is due and how it ends.
 struct Run {
+    /// Begun by push to talk: until the brain heard a request, a voice error
+    /// or a spoken stop ends it.
+    voice: bool,
     busy: bool,
     tasks: HashSet<String>,
     begun: Instant,
@@ -290,6 +300,10 @@ impl Worker {
     fn command(&mut self, c: Cmd) {
         match c {
             Cmd::Configure(cfg) => self.configure(*cfg),
+            Cmd::Ask(_) if self.run.is_some() => {
+                let why = "A task is running. Stop it first.";
+                self.shared.update(|s| s.notice = Some(why.into()));
+            }
             Cmd::Ask(text) => {
                 let planned_only = self.cfg.effective_mode() == Mode::DryRun;
                 self.shared.update(|s| {
@@ -300,11 +314,16 @@ impl Worker {
                     if go {
                         self.send_frame()?;
                         self.client().send_text(&text)?;
-                        self.start_run();
+                        self.start_run(false);
                     }
                     Ok(())
                 });
                 self.report(sent);
+            }
+            // While a task runs the session is ready: say "stop" or add to it.
+            Cmd::TalkStart if self.run.is_some() && self.cfg.stt != "off" => {
+                self.talking = true;
+                self.show(BuddyState::Listening);
             }
             Cmd::TalkStart => {
                 if self.cfg.stt == "off" {
@@ -312,13 +331,24 @@ impl Worker {
                     self.shared.update(|s| s.notice = Some(why.into()));
                     return;
                 }
-                match self.prepare() {
+                let asked = Rc::new(Cell::new(false));
+                match self.prepare_with(&asked) {
+                    // What was said while the question was open was not kept.
+                    Ok(true) if asked.get() => {
+                        self.end_talk();
+                        self.ended(Outcome::Stopped);
+                        let next = "Ready. Hold the talk shortcut and say it again.";
+                        self.shared.update(|s| s.notice = Some(next.into()));
+                    }
                     Ok(true) => {
                         self.talking = true;
                         self.show(BuddyState::Listening);
                     }
-                    Ok(false) => {}
-                    Err(e) => self.report(Err(e)),
+                    Ok(false) => self.end_talk(),
+                    Err(e) => {
+                        self.end_talk();
+                        self.report(Err(e));
+                    }
                 }
             }
             Cmd::Audio(pcm) => {
@@ -329,7 +359,13 @@ impl Worker {
                 }
             }
             Cmd::TalkEnd => {
-                if std::mem::take(&mut self.talking) {
+                if self.talking && self.run.is_some() {
+                    self.talking = false;
+                    self.show(BuddyState::Working);
+                    if let Err(e) = self.client().end_audio() {
+                        self.lost(e);
+                    }
+                } else if std::mem::take(&mut self.talking) {
                     self.show(BuddyState::Thinking);
                     let planned_only = self.cfg.effective_mode() == Mode::DryRun;
                     self.shared.update(|s| {
@@ -338,12 +374,20 @@ impl Worker {
                     });
                     let sent = self.send_frame().and_then(|_| self.client().end_audio());
                     if sent.is_ok() {
-                        self.start_run();
+                        self.start_run(true);
                     }
                     self.report(sent);
                 }
             }
             Cmd::Confirm { id, yes } => {
+                if yes && self.shared.get().driving {
+                    // Answered in the main window: wait until that is out of
+                    // the way, so the step reaches the app behind it.
+                    let start = Instant::now();
+                    while guard::in_front() && start.elapsed() < Duration::from_secs(1) {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
                 self.shared.update(|s| {
                     if s.confirm.as_ref().is_some_and(|c| c.id == id) {
                         s.confirm = None;
@@ -357,16 +401,7 @@ impl Worker {
             }
             Cmd::Consent(_) => {} // no question is open any more
             Cmd::Stop => {
-                self.talking = false;
-                if let Some(c) = &mut self.client
-                    && let Err(e) = c.stop_all()
-                {
-                    self.lost(e);
-                }
-                if let Some(o) = &self.overlay {
-                    o.clear();
-                }
-                self.finish(Outcome::Stopped);
+                self.halt(Outcome::Stopped);
             }
             Cmd::Quit => {}
         }
@@ -379,7 +414,7 @@ impl Worker {
     fn report(&mut self, result: Result<(), String>) {
         if let Err(e) = result {
             self.shared.update(|s| s.notice = Some(e));
-            self.finish(Outcome::Failed);
+            self.halt(Outcome::Failed);
         }
     }
 
@@ -438,7 +473,10 @@ impl Worker {
     fn start_brain(&mut self) -> Result<(), String> {
         if let Some(b) = &mut self.brain {
             match b.process.exited() {
-                None => return Ok(()),
+                None => {
+                    self.shared.update(|s| s.connection = Connection::Ready);
+                    return Ok(());
+                }
                 Some(why) => self.shared.update(|s| s.note(why)),
             }
             self.brain = None;
@@ -446,7 +484,8 @@ impl Worker {
         self.shared.update(|s| s.connection = Connection::Starting);
         let addr = free_addr()?;
         let token = owner::random_hex()?;
-        let command = brain_command(&self.options.python, addr, &token, &self.cfg);
+        let mut command = brain_command(&self.options.python, addr, &token, &self.cfg);
+        command.envs(self.options.brain_env.iter().cloned());
         let process = StartedBrain::start(command, addr, brain::START_WAIT)?;
         self.shared.update(|s| {
             for n in process.notes() {
@@ -519,14 +558,21 @@ impl Worker {
     /// Everything a request needs: a brain, a session, the user's consent and
     /// the input hooks. Ok(false): the user said no or stopped meanwhile.
     fn prepare(&mut self) -> Result<bool, String> {
+        self.prepare_with(&Default::default())
+    }
+
+    /// `asked`: set when the consent question was shown.
+    fn prepare_with(&mut self, asked: &Rc<Cell<bool>>) -> Result<bool, String> {
         self.start_brain()?;
         self.open_session()?;
         let recipients = self.shared.get().recipients;
         let (shared, inbox) = (self.shared.clone(), self.inbox.clone());
         let names = recipients.clone();
+        let asked = asked.clone();
         // The core's gate decides whether to ask and keeps the answer; the
         // window shows the question and this waits, reading the socket.
         let ask = move |_: &str, idle: &mut dyn FnMut()| -> Option<String> {
+            asked.set(true);
             shared.update(|s| s.consent = Some(names.clone()));
             let answer = loop {
                 let cmd = inbox.borrow().rx.recv_timeout(Duration::from_millis(30));
@@ -552,13 +598,17 @@ impl Worker {
         let accepted = gate.check(&recipients, &mut |_| {}, &mut || {
             c.keep_alive(Duration::from_millis(10))
         });
+        if let Err(e) = &accepted
+            && e.starts_with("cannot keep")
+        {
+            return Err(format!("Your answer could not be saved, so nothing was shared: {e}"));
+        }
         if accepted.is_err() || self.inbox.borrow_mut().stop_waits() {
-            self.finish(Outcome::Stopped);
+            self.halt(Outcome::Stopped);
             return Ok(false);
         }
         let fake = self.options.fake;
         let c = self.client();
-        c.resume();
         if !fake && !c.has_monitor() {
             let monitor = win::monitor::Monitor::start()?;
             c.set_user_monitor(Box::new(move || monitor.drain()));
@@ -568,6 +618,7 @@ impl Worker {
             // The window hides itself for Drive; let the app behind it come forward.
             std::thread::sleep(Duration::from_millis(350));
         }
+        self.client().resume();
         Ok(true)
     }
 
@@ -579,9 +630,10 @@ impl Worker {
         Ok(())
     }
 
-    fn start_run(&mut self) {
+    fn start_run(&mut self, voice: bool) {
         let now = Instant::now();
         self.run = Some(Run {
+            voice,
             busy: false,
             tasks: HashSet::new(),
             begun: now,
@@ -591,10 +643,38 @@ impl Worker {
         });
     }
 
+    /// The brain ended the task. The session stays for the next request, and
+    /// refuses commands until then: with no task open the stop hooks are off.
+    fn ended(&mut self, outcome: Outcome) {
+        if let Some(c) = &mut self.client {
+            c.hold();
+        }
+        self.finish(outcome);
+    }
+
+    /// This side ends the task: the user stopped it or it failed here. The
+    /// brain is told, and the session closes, so nothing it sent before it
+    /// heard can run later.
+    fn halt(&mut self, outcome: Outcome) {
+        if let Some(c) = &mut self.client {
+            let _ = c.stop_all();
+        }
+        self.end_talk();
+        if let Some(o) = &self.overlay {
+            o.clear();
+        }
+        self.finish(outcome);
+        self.close();
+    }
+
+    fn end_talk(&mut self) {
+        self.talking = false;
+        self.shared.update(|s| s.talk_ended += 1);
+    }
+
     fn finish(&mut self, outcome: Outcome) {
         self.run = None;
         if let Some(c) = &mut self.client {
-            c.release_input();
             c.idle();
         }
         self.shared.update(|s| s.end(outcome));
@@ -618,15 +698,20 @@ impl Worker {
         }
         self.collect();
         let Some(c) = &mut self.client else { return Ok(()) };
-        if self.run.is_none() {
+        if self.run.is_none() && !self.talking {
             return Ok(());
         }
         c.poll_user()?;
-        if c.stopped() {
-            if let Some(o) = &self.overlay {
-                o.clear();
-            }
-            self.finish(Outcome::Stopped);
+        let took_over = c.take_takeover();
+        if took_over {
+            let why = "You used the mouse or keyboard, so Freefall stopped.";
+            self.shared.update(|s| s.notice = Some(why.into()));
+        }
+        if c.stopped() || took_over {
+            self.halt(Outcome::Stopped);
+            return Ok(());
+        }
+        if self.run.is_none() {
             return Ok(());
         }
         let now = Instant::now();
@@ -686,11 +771,16 @@ impl Worker {
                     Some(run) if !rest => run.busy = true,
                     // The brain rests again after it worked: the task is over.
                     Some(run) if run.busy => {
-                        self.finish(if l.label == "Paused" {
+                        self.ended(if l.label == "Paused" {
                             Outcome::Stopped
                         } else {
                             Outcome::Done
                         });
+                        return;
+                    }
+                    // "Stop", said with nothing else running.
+                    Some(run) if run.voice && run.tasks.is_empty() && l.label == "Paused" => {
+                        self.ended(Outcome::Stopped);
                         return;
                     }
                     _ => {}
@@ -738,10 +828,17 @@ impl Worker {
             }
             BrainEvent::Error(e) => {
                 self.shared.update(|s| s.notice = Some(e.message));
-                // Refused before a task existed: none will ever end.
-                let refused = matches!(e.code.as_str(), "missing_key" | "dry_run_only" | "bad_config");
-                if self.run.is_some() && (refused || e.code.starts_with("audio")) {
-                    self.finish(Outcome::Failed);
+                let Some(run) = &self.run else { return };
+                let idle = !run.busy && run.tasks.is_empty();
+                // Refused before a task existed: none will ever end. A voice
+                // error while a task runs is only about what was just said.
+                let over = match e.code.as_str() {
+                    "missing_key" | "dry_run_only" | "bad_config" => true,
+                    "bad_event" => idle,
+                    code => code.starts_with("audio") && run.voice && idle,
+                };
+                if over {
+                    self.halt(Outcome::Failed);
                 }
             }
             BrainEvent::TaskUpdated(t) => {
@@ -758,7 +855,7 @@ impl Worker {
                         });
                     }
                 } else if run.tasks.remove(&id) && run.tasks.is_empty() {
-                    self.finish(if t.state == "done" {
+                    self.ended(if t.state == "done" {
                         Outcome::Done
                     } else {
                         Outcome::Stopped
@@ -890,6 +987,10 @@ mod tests {
     /// The engine with the fake desktop and the real brain, when
     /// FREEFALL_PYTHON names a Python that has it.
     fn rig(name: &str, provider: &str, mode: Mode) -> Option<Rig> {
+        rig_with(name, provider, mode, "fake:search", &[])
+    }
+
+    fn rig_with(name: &str, provider: &str, mode: Mode, stt: &str, env: &[(&str, &str)]) -> Option<Rig> {
         let Some(python) = std::env::var_os("FREEFALL_PYTHON").map(PathBuf::from) else {
             eprintln!("skipped: set FREEFALL_PYTHON to a Python with the brain installed");
             return None;
@@ -901,12 +1002,13 @@ mod tests {
             python,
             fake: true,
             consent_file: Some(dir.join("consent.json")),
+            brain_env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         };
         let engine = Engine::start(options, shared.clone(), None);
         let cfg = Config {
             provider: provider.into(),
             scripted: provider == "fake:demo",
-            stt: "fake:search".into(),
+            stt: stt.into(),
             mode: Some(mode),
             target: (mode == Mode::Background).then(|| "FixtureApp".into()),
             drive_consent: true,
@@ -1004,6 +1106,76 @@ mod tests {
         assert_eq!(s.task.unwrap().outcome, Outcome::Done, "{:?} {:?}", s.notice, s.log);
     }
 
+    #[test]
+    fn a_tap_on_the_talk_shortcut_leaves_a_running_task_alone() {
+        // A slow script, so the tap falls inside the task.
+        let env = [("FREEFALL_FAKE_CHUNK_MS", "80")];
+        let Some(r) = rig_with("tap", "fake:demo", Mode::DryRun, "fake:search", &env) else {
+            return;
+        };
+        r.send(Cmd::Ask("show me a dry run".into()));
+        r.until("consent question", |s| s.consent.is_some());
+        r.send(Cmd::Consent(true));
+        r.until("first step", |s| s.task.as_ref().is_some_and(|t| !t.steps.is_empty()));
+        r.send(Cmd::TalkStart);
+        r.send(Cmd::TalkEnd);
+        let s = r.until("voice error", |s| s.notice.is_some());
+        assert!(s.running(), "the task goes on, with its stop hooks: {:?}", s.task);
+        let s = r.until("end", ended);
+        assert_eq!(s.task.unwrap().outcome, Outcome::Done);
+    }
+
+    #[test]
+    fn a_stop_mid_task_ends_it_for_good() {
+        let env = [("FREEFALL_FAKE_CHUNK_MS", "80")];
+        let Some(r) = rig_with("midstop", "fake:demo", Mode::DryRun, "fake:search", &env) else {
+            return;
+        };
+        r.send(Cmd::Ask("show me a dry run".into()));
+        r.until("consent question", |s| s.consent.is_some());
+        r.send(Cmd::Consent(true));
+        r.until("first step", |s| s.task.as_ref().is_some_and(|t| !t.steps.is_empty()));
+        r.send(Cmd::Stop);
+        let steps = r.until("stop", ended).task.unwrap().steps.len();
+        std::thread::sleep(Duration::from_secs(2));
+        let t = r.shared.get().task.unwrap();
+        assert_eq!((t.outcome, t.steps.len()), (Outcome::Stopped, steps));
+    }
+
+    #[test]
+    fn a_spoken_stop_and_the_first_voice_request_end_cleanly() {
+        let Some(r) = rig_with("voice", "fake:demo", Mode::DryRun, "fake:stop", &[]) else {
+            return;
+        };
+        let second = || vec![1u8; 24_000 * 2];
+        r.send(Cmd::TalkStart);
+        r.until("consent question", |s| s.consent.is_some());
+        r.send(Cmd::Audio(second()));
+        r.send(Cmd::TalkEnd);
+        r.send(Cmd::Consent(true));
+        let s = r.until("hint", |s| s.notice.is_some());
+        assert!(s.notice.unwrap().contains("say it again") && !r.shared.get().running());
+        r.send(Cmd::TalkStart);
+        r.send(Cmd::Audio(second()));
+        r.send(Cmd::TalkEnd);
+        let s = r.until("end", ended);
+        assert_eq!(s.task.unwrap().outcome, Outcome::Stopped, "{:?}", s.notice);
+    }
+
+    #[test]
+    fn an_answer_that_cannot_be_saved_says_so() {
+        let Some(r) = rig("unsaved", "fake:demo", Mode::DryRun) else {
+            return;
+        };
+        // A folder where the file goes: the write fails.
+        std::fs::create_dir_all(r.dir.join("consent.json")).unwrap();
+        r.send(Cmd::Ask("show me a dry run".into()));
+        r.until("consent question", |s| s.consent.is_some());
+        r.send(Cmd::Consent(true));
+        let s = r.until("end", ended);
+        assert!(s.notice.unwrap().contains("could not be saved"));
+    }
+
     /// The real capture, UI Automation and hooks against upstream's fixture
     /// window: Background only, so the pointer and the keyboard are untouched.
     /// Needs FREEFALL_WINDOWS_E2E=1, FREEFALL_PYTHON and FREEFALL_FIXTURE
@@ -1040,6 +1212,7 @@ mod tests {
             python: std::env::var_os("FREEFALL_PYTHON").expect("FREEFALL_PYTHON").into(),
             fake: false,
             consent_file: Some(dir.join("consent.json")),
+            brain_env: Vec::new(),
         };
         let r = Rig {
             engine: Engine::start(options, shared.clone(), None),

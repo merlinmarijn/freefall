@@ -28,6 +28,9 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     exe.parent.mkdir(parents=True)
     client = pe(["KERNEL32.dll"])  # a client the import check passes
     exe.write_bytes(client)
+    app = root / "clients/windows-app/target/release/Freefall.exe"
+    app.parent.mkdir(parents=True)
+    app.write_bytes(pe(["USER32.dll"]))
     stage = script.parent / "out/stage"
     stage.mkdir(parents=True)
     stale = stage / "stale.txt"
@@ -37,8 +40,10 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     $ErrorActionPreference = 'Stop'
     function cargo {
         $global:LASTEXITCODE = 0
-        $exe = Join-Path $env:CHECKOUT 'clients\target\release\freefall-windows.exe'
-        @{ reason = 'compiler-artifact'; target = @{ name = 'freefall-windows' }; executable = $exe } |
+        $name = $args[[array]::IndexOf($args, '--bin') + 1]
+        $target = if ($name -ceq 'Freefall') { 'clients\windows-app\target' } else { 'clients\target' }
+        $exe = Join-Path $env:CHECKOUT "$target\release\$name.exe"
+        @{ reason = 'compiler-artifact'; target = @{ name = $name }; executable = $exe } |
             ConvertTo-Json -Compress
     }
     function Invoke-WebRequest { throw 'stopped before download' }
@@ -60,3 +65,4 @@ def test_msi_uses_literal_checkout_paths(tmp_path, checkout):
     )
     assert not stale.exists()
     assert (stage / "bin" / exe.name).read_bytes() == client
+    assert (stage / "app" / app.name).read_bytes() == app.read_bytes()

@@ -32,6 +32,12 @@ fn hits_own_window(
     })
 }
 
+/// Whether one of this app's windows is in front.
+pub fn in_front() -> bool {
+    // SAFETY: a plain query.
+    is_own(unsafe { GetForegroundWindow() })
+}
+
 fn is_own(h: HWND) -> bool {
     let mut pid = 0;
     // SAFETY: a plain query; a stale or null handle leaves pid at 0.

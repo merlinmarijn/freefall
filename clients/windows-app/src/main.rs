@@ -71,6 +71,7 @@ fn run(isolated: bool, background: bool) -> Result<(), String> {
     let options = Options {
         python: python.clone(),
         fake: isolated,
+        brain_env: Vec::new(),
         consent_file: if isolated { None } else { engine::default_consent_file() },
     };
     let engine = Engine::start(options, shared.clone(), overlay.clone());

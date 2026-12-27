@@ -64,12 +64,14 @@ def test_every_python_org_binary_needs_its_exact_signer():
     psf = re.search(r"\$PsfThumbprints = @\((.*?)\n\)", SCRIPT, re.S).group(1)
     ms = dict(re.findall(r'"([0-9A-F]+)" = "([^"]+)"', re.search(r"\$MsSigners = @\{(.*?)\n\}", SCRIPT, re.S).group(1)))
     thumbs = re.findall(r'"([0-9A-F]+)"', psf) + list(ms)
-    assert len(thumbs) == 5 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
+    assert len(thumbs) == 6 and all(re.fullmatch(r"[0-9A-F]{40}", t) for t in thumbs)
     # The runtime DLLs' own signature, and the Windows system catalog's that a
     # Windows runner reported for vcruntime140_1.dll (public msi job, 49a36d7).
     assert ms == {
         "2650247AC56048BC7928663C02733D25898A1D6E": "Microsoft Windows Software Compatibility Publisher",
         "AD714D3C4B2B794A95441375C954130E9109EF4C": "Microsoft Windows",
+        # The catalog's renewed certificate, on an up to date Windows 11.
+        "667BBA1E1F478221AA65DE4F75187A751B03A453": "Microsoft Windows",
     }
     for ext in (".exe", ".dll", ".pyd"):
         assert f'"{ext}"' in SCRIPT
@@ -134,10 +136,30 @@ def test_the_windows_lock_matches_the_pins_with_pywin32_and_without_mac_packages
     pins = dmg.check_target_lock("windows")  # raises on any difference
     lock = dmg.parse_lock(dmg.WINDOWS_LOCK.read_text())
     assert set(lock) == set(pins) and lock["pywin32"][0] == "312" and "setuptools" in lock
-    assert not any(n.startswith("pyobjc") for n in lock) and "onnxruntime" not in lock
+    assert not any(n.startswith("pyobjc") for n in lock)
+    # On-device speech, with the DMG's versions.
+    mac = dmg.parse_lock(dmg.LOCK.read_text())
+    for name in ("onnxruntime", "onnx-asr", "numpy"):
+        assert lock[name][0] == mac[name][0], name
     # The macOS lock is unchanged: pywin32 only applies on win32.
     assert "pywin32" not in dmg.parse_lock(dmg.LOCK.read_text())
     dmg.check_target_lock("macos")
+
+
+def test_the_speech_engine_ships_with_the_runtime_it_needs_and_no_model():
+    """onnxruntime needs msvcp140.dll and msvcp140_1.dll, which python.org does
+    not ship: they come from Microsoft's redistributable, pinned and unpacked."""
+    sha = re.search(r'\$VcSha256 = "([0-9A-F]{64})"', SCRIPT)
+    url = re.search(r'\$VcUrl = "([^"]+)"', SCRIPT).group(1)
+    assert sha and url.startswith("https://download.visualstudio.microsoft.com/") and "/$VcSha256/" in url
+    unpack = SCRIPT.index("& $Wix burn extract $VcExe")
+    assert SCRIPT.index("if ($Actual -ne $VcSha256) { throw") < unpack < SCRIPT.index("& $Wix build")
+    assert "& $VcExe" not in SCRIPT and "Start-Process" not in SCRIPT, "never run"
+    # Checked by what the files import, and by what the bundled Python loads.
+    assert unpack < SCRIPT.index('check_msi.py") runtime $PyDir') < SCRIPT.index("& $Python -I -B -c $SpeechCheck")
+    assert "speech-model" not in SCRIPT and "huggingface" not in SCRIPT
+    # pip check lets one known line pass, not a second one next to it.
+    assert "-not ($PipCheck.Count -eq 1 -and $PipCheck[0] -ceq $KnownMissing)" in SCRIPT
 
 
 def test_markers_are_evaluated_strictly(dmg):

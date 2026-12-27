@@ -1795,7 +1795,7 @@ fn a_stop_or_the_end_of_the_task_closes_an_open_question() {
 }
 
 #[test]
-fn the_stop_button_refuses_commands_until_the_next_request() {
+fn after_a_stop_or_a_finished_task_nothing_runs_until_the_next_request() {
     let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
     assert!(c.capture_once().unwrap());
     brain.expect("media");
@@ -1874,4 +1874,35 @@ fn push_to_talk_sends_audio_frames_then_the_end() {
     assert_eq!(brain.expect("media")["kind"], 2);
     assert_eq!(brain.expect("media")["seq"], 2);
     brain.expect("input.audio.end");
+}
+
+#[test]
+fn a_command_that_arrives_after_the_task_ended_is_refused() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    c.hold();
+    let click = json!([{"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1}]);
+    assert_eq!(command(&mut brain, &mut c, click)[0]["ok"], false);
+    assert!(h.posted.borrow().is_empty());
+}
+
+#[test]
+fn typing_right_after_a_click_on_a_password_field_asks_even_before_the_focus_moved() {
+    let (mut c, mut brain, h) = session_with(Mode::Drive, false, |cfg| cfg.drive_consent = true);
+    *h.focused_password.borrow_mut() = Some(false); // the old field still has it
+    *h.password_at_click.borrow_mut() = true;
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let cmds = json!([
+        {"cmd_id": "c_1", "line": "click 10 10", "frame_seq": 1},
+        {"cmd_id": "c_2", "line": "type \"hunter2\"", "frame_seq": 1},
+    ]);
+    let results = command(&mut brain, &mut c, cmds);
+    assert_eq!(
+        (&results[0]["ok"], &results[1]["error"]),
+        (&json!(true), &json!("secure_field"))
+    );
 }

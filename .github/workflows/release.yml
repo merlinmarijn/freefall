@@ -3,7 +3,8 @@
 # attestations. Never publishes: a maintainer reads the draft and publishes it.
 #   Freefall-macOS.dmg              scripts/build_dmg.sh, checked by scripts/check_dmg.sh
 #   Freefall-linux-x86_64.AppImage  clients/linux/packaging/build-appimage.sh
-#   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (bundles the
+#   Freefall-windows-x64.msi        clients/windows/packaging/build-msi.ps1 (the
+#                                   desktop app, the console client and the
 #                                   pinned python.org embeddable Python, signed by the PSF)
 # The DMG is ad-hoc signed and not notarized until five secrets exist in the
 # `release` environment: MACOS_CERT_P12 (base64 of the Developer ID
@@ -233,7 +234,7 @@ jobs:
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
           clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
-          # What the package ships: launchers, Start menu entry, PATH, setup
+          # What the package ships: the app, launchers, Start menu entry, PATH, setup
           # pages (the v0.2.0 MSI had none of the first or the last two).
           python -I scripts/ci/check_msi.py tables "clients/windows/packaging/out/Freefall-$version-x64.msi"
           if ($LASTEXITCODE -ne 0) { throw "the MSI is incomplete (see above)" }

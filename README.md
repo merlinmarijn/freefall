@@ -29,6 +29,15 @@ Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Lin
 > - Code: [https://github.com/walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Downloads: only from its [Releases page](https://github.com/walidboulanouar/freefall/releases).
 > - Not ours: freefall.site, freefall.sh, freefallcheck.com and look-alike repos such as github.com/hawerjamon/freefall. Do not download from them or trust them.
 
+## This fork: a Windows desktop app
+
+[merlinmarijn/freefall](https://github.com/merlinmarijn/freefall) adds a native
+Windows app to Freefall: a window with setup and settings, a tray icon, the
+companion and drawings, push to talk, and Drive. It is a preview and not signed.
+What it does, what is not ported yet and how to build it:
+[clients/windows-app/README.md](clients/windows-app/README.md). The rest of this
+page is upstream's and describes the Mac app.
+
 ## Quickstart (Mac)
 
 1. **Install.** In Terminal, run `curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh`. It checks the download, installs Freefall.app and opens it. Or use the DMG ([below](#install)).

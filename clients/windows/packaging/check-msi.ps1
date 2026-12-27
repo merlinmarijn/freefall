@@ -7,13 +7,14 @@
   installs the MSI silently and checks:
   - Apps and features lists Freefall (an uninstall entry named Freefall, with
     its version and the uninstall command);
-  - the Start menu entry "Freefall" points at freefall.cmd in the install folder;
+  - the Start menu entry "Freefall" points at app\Freefall.exe in the install
+    folder and has an icon;
   - the installed files are there, and the installed brain imports, with the
     parts of pywin32 that mcp uses;
   - bin\ is on the machine PATH, and freefall.exe, freefall-brain.cmd and freefall-windows.exe
-    found by name there are the installed ones;
-  - removing it takes away the entry, the Start menu entry, the folder and the
-    PATH entry.
+    found by name there are the installed ones; app\ is not on it;
+  - removing it closes a running Freefall.exe and takes away the entry, the
+    Start menu entry, the folder and the PATH entry, but not the user's settings.
   Both msiexec logs are written next to the MSI.
 
 .EXAMPLE
@@ -65,7 +66,7 @@ if ($Entry.Publisher -ne "Freefall") { throw "Apps and features: publisher '$($E
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall.exe", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+foreach ($f in @("app\Freefall.exe", "freefall.cmd", "freefall-brain.cmd", "bin\freefall.exe", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
 }
 
@@ -80,6 +81,7 @@ function Get-MachinePathEntries {
 }
 $BinDir = Join-Path $InstallDir "bin"
 if ((Get-MachinePathEntries) -notcontains $BinDir) { throw "machine PATH is missing $BinDir" }
+if ((Get-MachinePathEntries) -contains (Join-Path $InstallDir "app")) { throw "app\ is on the machine PATH: 'freefall' would start the desktop app" }
 # cmd.exe and where.exe look in the current folder before PATH: run from one
 # with no launcher in it, so only the installed copy can answer (public #1131).
 Push-Location -LiteralPath $env:TEMP
@@ -142,13 +144,33 @@ if ($Launcher -match "[^\r]`n") { throw "freefall.cmd was installed with LF-only
 
 if (-not (Test-Path -LiteralPath $Shortcut)) { throw "no Start menu entry at $Shortcut" }
 $Link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
-$Want = Join-Path $InstallDir "freefall.cmd"
+$Want = Join-Path $InstallDir "app\Freefall.exe"
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
+# "path,index": the installer's own copy of the icon, or nothing.
+$IconFile = $Link.IconLocation -replace ',-?\d+$', ''
+if (-not $IconFile -or -not (Test-Path -LiteralPath $IconFile)) { throw "the Start menu entry has no icon ('$($Link.IconLocation)')" }
 Write-Host "Start menu: Freefall -> $($Link.TargetPath)"
+$AppVersion = (Get-Item -LiteralPath $Want).VersionInfo.ProductVersion
+if (-not $AppVersion) { throw "app\Freefall.exe has no version info" }
+Write-Host "app\Freefall.exe: version $AppVersion"
 
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
 if ($LASTEXITCODE -ne 0) { throw "the installed brain does not import" }
+# The engine for speech on this PC ships; a speech model does not.
+& $Python -I -B -c "import numpy, onnx_asr, onnxruntime; from freefall.audio import local_speech; assert local_speech.runtime_available(); print('installed speech engine imports')"
+if ($LASTEXITCODE -ne 0) { throw "the installed speech engine does not import" }
+if (Get-ChildItem -LiteralPath $InstallDir -Recurse -Filter "encoder-model*") { throw "a speech model was installed" }
+
+# Uninstall while the app runs, as a user would with Freefall in the tray, and
+# with settings of the user's in place.
+$UserDir = Join-Path $env:APPDATA "Freefall"
+$Marker = Join-Path $UserDir "check-msi.txt"
+New-Item -ItemType Directory -Force -Path $UserDir | Out-Null
+Set-Content -LiteralPath $Marker -Value "kept" -Encoding ascii
+$Running = Start-Process -FilePath $Want -ArgumentList "--background" -PassThru
+$StayedUp = -not $Running.WaitForExit(5000)
+if (-not $StayedUp) { Write-Host "not checked: closing a running app (Freefall.exe ended by itself with code $($Running.ExitCode); a runner may have no graphics for it)" }
 
 Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
@@ -156,4 +178,10 @@ if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninsta
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
+if ($StayedUp) {
+  if (-not $Running.WaitForExit(5000)) { throw "Freefall.exe still runs after uninstall" }
+  Write-Host "the running Freefall.exe was closed"
+}
+if (-not (Test-Path -LiteralPath $Marker)) { throw "uninstalling removed the user's settings folder $UserDir" }
+Remove-Item -LiteralPath $Marker -Force
 Write-Host "install check: PASS"

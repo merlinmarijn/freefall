@@ -1,14 +1,25 @@
 //! The few Win32 calls the window needs.
 
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
 use freefall_windows::win::probe;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, GWL_EXSTYLE, GetCursorPos, GetWindowDisplayAffinity, GetWindowLongPtrW, IsWindowVisible,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE,
+    EnumThreadWindows, GWL_EXSTYLE, GetCursorPos, GetWindowDisplayAffinity, GetWindowLongPtrW, HWND_TOPMOST,
+    IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowDisplayAffinity, SetWindowLongPtrW,
+    SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WM_ENDSESSION, WM_QUERYENDSESSION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
+
+use crate::engine::Cmd;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppWindow {
@@ -85,38 +96,99 @@ pub fn leave_out_of_capture() {
     }
 }
 
-/// Clicking the window called `title` leaves the focus where it is.
-pub fn never_activate(title: &str) {
+/// Keep the window off the screen while its first frame is drawn, or let it
+/// show again. eframe shows it after that frame whatever it was asked; a
+/// cloaked window does not flash, and a tiling window manager leaves it alone
+/// instead of showing it again after it was hidden.
+pub fn cloak(on: bool) {
+    let value = BOOL::from(on);
     for h in mine() {
-        if probe::title(h.0 as isize) == title {
-            // SAFETY: a window of this thread.
+        if probe::title(h.0 as isize) == "Freefall" {
+            // SAFETY: a window of this thread and a BOOL of the size given.
             unsafe {
-                let style = GetWindowLongPtrW(h, GWL_EXSTYLE);
-                let want = style | WS_EX_NOACTIVATE.0 as isize;
-                if style != want {
-                    SetWindowLongPtrW(h, GWL_EXSTYLE, want);
-                }
+                let _ = DwmSetWindowAttribute(h, DWMWA_CLOAK, (&raw const value).cast(), size_of::<BOOL>() as u32);
             }
         }
     }
 }
 
-/// Where a window of this size (points) sits at the bottom centre of the
-/// monitor with the pointer, in points.
-pub fn bottom_center(w: f32, h: f32, scale: f32) -> Option<(f32, f32)> {
-    let mut p = POINT::default();
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain reads into locals of the right size.
-    unsafe {
-        GetCursorPos(&mut p).ok()?;
-        GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mut info)
-            .ok()
-            .ok()?;
+/// Style, place and show the window called `title`, once; it is created
+/// hidden. Clicking it leaves the focus where it is, and as a tool window it
+/// stays out of Alt+Tab. Both are set before it shows, since a tiling window
+/// manager decides then whether to resize it. `w` and `h` in points; it sits
+/// at the bottom centre of the monitor with the pointer.
+pub fn show_question(title: &str, w: f32, h: f32) {
+    let quiet = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+    for window in mine() {
+        if probe::title(window.0 as isize) != title {
+            continue;
+        }
+        // SAFETY: a window of this thread; the rest reads into locals of the
+        // right size.
+        unsafe {
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            if style & quiet == quiet {
+                continue; // shown on an earlier frame
+            }
+            SetWindowLongPtrW(window, GWL_EXSTYLE, (style | quiet) & !(WS_EX_APPWINDOW.0 as isize));
+            let mut p = POINT::default();
+            let _ = GetCursorPos(&mut p);
+            let monitor = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            let (mut dpi, mut _y) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut _y);
+            let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+            let r = info.rcWork;
+            let _ = SetWindowPos(
+                window,
+                Some(HWND_TOPMOST),
+                (r.left + r.right - px(w)) / 2,
+                r.bottom - px(h + 24.0),
+                px(w),
+                px(h),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+        }
     }
-    let r = info.rcWork;
-    let x = (r.left + r.right) as f32 / 2.0 / scale - w / 2.0;
-    Some((x, r.bottom as f32 / scale - h - 24.0))
+}
+
+static ENGINE: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
+
+/// Quit when Windows ends the session, or an installer that replaces this
+/// program asks for it (Restart Manager sends the same messages). Closing the
+/// window alone only hides it, and the installer would then end the program
+/// by force, with a key perhaps still held down.
+pub fn end_with_windows(engine: &Sender<Cmd>) {
+    if ENGINE.set(Mutex::new(engine.clone())).is_err() {
+        return; // done on an earlier frame
+    }
+    for h in mine() {
+        if probe::title(h.0 as isize) == "Freefall" {
+            // SAFETY: a window of this thread, and a procedure that lives as
+            // long as the program.
+            unsafe {
+                let _ = SetWindowSubclass(h, Some(session_end), 1, 0);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn session_end(h: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize) -> LRESULT {
+    match msg {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if w.0 != 0 => {
+            if let Some(tx) = ENGINE.get().and_then(|m| m.lock().ok()) {
+                let _ = tx.send(Cmd::Quit);
+            }
+            // Time to let go of held keys. The brain ends with this process.
+            std::thread::sleep(Duration::from_millis(400));
+            std::process::exit(0);
+        }
+        // SAFETY: passes the message on unchanged.
+        _ => unsafe { DefSubclassProc(h, msg, w, l) },
+    }
 }

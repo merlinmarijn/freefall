@@ -181,18 +181,33 @@ fn recipients_with_jobs(
     to
 }
 
+/// The brain says the screen leaves this computer, but nothing in its specs
+/// names where to: its config file points a local model's address elsewhere.
+fn unnamed_server(created: &SessionCreated, named: &[String]) -> Option<String> {
+    let scripted = created.provider.as_deref().is_some_and(|p| p.starts_with("fake"));
+    (named.is_empty() && created.screen_local == Some(false) && !scripted)
+        .then(|| "the model server set in the brain's config".into())
+}
+
 /// The hosted services the brain sends to, as the consent step names them.
 /// Empty when everything stays on this computer.
 pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
-    recipients_with_jobs(created, base_url)
+    let mut to: Vec<String> = recipients_with_jobs(created, base_url)
         .into_iter()
         .map(|(name, _)| name)
-        .collect()
+        .collect();
+    to.extend(unnamed_server(created, &to));
+    to
 }
 
 /// One line for the start of a run: who receives what.
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);
+    if to.is_empty()
+        && let Some(server) = unnamed_server(created, &[])
+    {
+        return format!("hosted services the brain sends screen, text or audio to: {server}");
+    }
     if to.is_empty() {
         return "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
             .into();
@@ -214,6 +229,7 @@ mod tests {
 
     fn created(provider: &str, decider: &str, stt: &str, voice_local: bool) -> SessionCreated {
         SessionCreated {
+            screen_local: None,
             session: "s".into(),
             brain: "freefall/0.2".into(),
             missing_key_env: None,
@@ -327,5 +343,18 @@ mod tests {
         assert_eq!(brain_recipient("ws://127.0.0.1:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://[::1]:8765/v1/session"), None);
         assert_eq!(brain_recipient("ws://localhost:8765/v1/session"), None);
+    }
+
+    #[test]
+    fn a_local_model_on_another_machine_is_never_called_local() {
+        let mut c = created("ollama:qwen3-vl", "local", "off", false);
+        c.screen_local = Some(true);
+        assert!(recipients(&c, &none).is_empty());
+        c.screen_local = Some(false);
+        assert_eq!(recipients(&c, &none), ["the model server set in the brain's config"]);
+        assert!(line(&c, &none).contains("set in the brain's config"));
+        let mut hosted = created("openai:gpt-6-luna", "local", "off", false);
+        hosted.screen_local = Some(false);
+        assert_eq!(recipients(&hosted, &none), ["OpenAI"], "named already");
     }
 }

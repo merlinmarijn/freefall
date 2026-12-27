@@ -274,9 +274,21 @@ impl Accessibility for WinAx {
         Ok(self.last.iter().map(|e| uia::to_ax(e, &start)).collect())
     }
 
-    fn focused_password(&mut self) -> Option<bool> {
-        // SAFETY: reads one flag of the focused element on this thread's UIA client.
-        unsafe { self.uia.GetFocusedElement().ok()?.CurrentIsPassword().ok() }.map(|b| b.as_bool())
+    fn focused_password(&mut self, clicked: Option<(f64, f64)>) -> Option<bool> {
+        // SAFETY: reads one flag of an element on this thread's UIA client.
+        let flag = |e: windows::core::Result<IUIAutomationElement>| unsafe { e.ok()?.CurrentIsPassword().ok() };
+        let focused = flag(unsafe { self.uia.GetFocusedElement() })?.as_bool();
+        let under = match clicked {
+            Some((x, y)) => {
+                let p = windows::Win32::Foundation::POINT {
+                    x: x.floor() as i32,
+                    y: y.floor() as i32,
+                };
+                flag(unsafe { self.uia.ElementFromPoint(p) })?.as_bool()
+            }
+            None => false,
+        };
+        Some(focused || under)
     }
 
     fn act(&mut self, target: TargetBinding, element: &AxElement, action: &AxAction) -> Result<&'static str, String> {

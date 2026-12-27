@@ -142,6 +142,9 @@ const KEEP_TABLES: usize = 8;
 /// for the result to reach it.
 pub const FOCUS_SETTLE: Duration = Duration::from_millis(1500);
 
+/// How long an app may take to move its focus after a click or a key.
+const FOCUS_MOVES: Duration = Duration::from_millis(250);
+
 const POINTER_REFUSAL_HINT: &str =
     "Background pointer input refused. Check that the requested point is inside the target window and unobstructed.";
 const KEYBOARD_REFUSAL_HINT: &str = "Background keyboard/text input refused. Check that the target window is still open and the intended field is selected.";
@@ -235,6 +238,7 @@ pub struct Client<T: Transport> {
     /// Confirmations waiting for the user (`ConfirmPolicy::Ask`).
     confirms: Vec<String>,
     audio_seq: u32,
+    taken_over: bool,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -284,6 +288,7 @@ impl<T: Transport> Client<T> {
             host: None,
             confirms: Vec::new(),
             audio_seq: 0,
+            taken_over: false,
         }
     }
 
@@ -360,8 +365,24 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    /// Accept work again after a stop, on the user's next request. A client
-    /// with a window keeps its session; a headless run ends instead.
+    /// The task is over: refuse whatever else arrives until `resume`.
+    pub fn hold(&mut self) {
+        self.stopped = true;
+        self.queue.clear();
+        self.wake = None;
+        self.confirms.clear();
+        self.release_input();
+    }
+
+    /// Whether the user took over with the mouse or the keyboard since the
+    /// last call.
+    pub fn take_takeover(&mut self) -> bool {
+        std::mem::take(&mut self.taken_over)
+    }
+
+    /// Accept work again after `hold`, on the user's next request. After a
+    /// stop, open a new session instead: commands the brain sent before it
+    /// heard of the stop may still be on their way in this one.
     pub fn resume(&mut self) {
         self.arbiter.kill.reset();
         self.stopped = false;
@@ -958,7 +979,16 @@ impl<T: Transport> Client<T> {
         }
         let Some(target) = self.binding() else {
             // Full-screen Drive: only the focused element's password flag.
-            return self.cfg.mode != Mode::Drive || self.b.ax.focused_password().unwrap_or(true);
+            if self.cfg.mode != Mode::Drive {
+                return true;
+            }
+            // The app moves its focus after the click or Tab before this
+            // line; read too early, the flag is the old field's.
+            if let Some(at) = self.last_ran_at {
+                std::thread::sleep(FOCUS_MOVES.saturating_sub(at.elapsed()));
+            }
+            let clicked = self.clicked.and_then(|((x, y), m)| m.to_global(x, y).ok());
+            return self.b.ax.focused_password(clicked).unwrap_or(true);
         };
         let (clicked, m) = match self.clicked {
             Some((p, m)) => (Some(p), m),
@@ -1164,7 +1194,10 @@ impl<T: Transport> Client<T> {
     fn halt(&mut self, d: Decision) -> Result<Decision, String> {
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.taken_over = true;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 NackScope::Escape

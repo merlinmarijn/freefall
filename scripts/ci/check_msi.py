@@ -1,7 +1,8 @@
-"""Check the built Windows MSI and its client before anyone installs them. Stdlib only.
+"""Check the built Windows MSI and its programs before anyone installs them. Stdlib only.
 
     python3 scripts/ci/check_msi.py tables <Freefall-x.y.z-x64.msi>
-    python3 scripts/ci/check_msi.py imports <freefall-windows.exe>
+    python3 scripts/ci/check_msi.py imports <freefall-windows.exe or Freefall.exe>
+    python3 scripts/ci/check_msi.py runtime <the bundled Python's folder>
 
 The v0.2.0 MSI installed no launcher (no freefall.cmd, no bin\\freefall-brain.cmd),
 no Start menu entry, and showed no setup pages: a progress bar that closed
@@ -11,18 +12,24 @@ clean Windows does not have.
 
 `tables` reads the MSI's own database, so it sees what the package ships, not
 what the sources say. It fails unless the package has:
-  - the launchers, the client, the brain's python.exe and LICENSE.txt, at
-    their paths under the install folder;
-  - the Start menu entry "Freefall" running freefall.cmd;
-  - bin\\ added to PATH;
+  - the desktop app, the launchers, the client, the brain's python.exe and
+    LICENSE.txt, at their paths under the install folder;
+  - the Start menu entry "Freefall" running app\\Freefall.exe, with an icon
+    there and in Apps and features;
+  - bin\\ added to PATH, and not app\\ (its Freefall.exe would hide the
+    freefall command);
   - the setup pages (license, progress, a last page naming the folder);
   - the upgrade code of every earlier release, so it upgrades in place.
 On Windows it reads the MSI through msi.dll; elsewhere through msiinfo
 (msitools).
 
-`imports` reads the client's PE import tables and fails when it needs a
+`imports` reads a program's PE import tables and fails when it needs a
 Visual C++ runtime DLL (vcruntime, msvcp, ...), which only ships with
 Windows as a separately installed redistributable.
+
+`runtime` is the same question for the bundled Python and its packages, which
+bring those DLLs along: each one a program or module there needs must be next
+to it or next to python.exe.
 """
 
 from __future__ import annotations
@@ -37,6 +44,7 @@ from pathlib import Path
 UPGRADE_CODE = "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"
 # Paths under the install folder, compared without case.
 REQUIRED_FILES = (
+    "app\\Freefall.exe",
     "freefall.cmd",
     "freefall-brain.cmd",
     "bin\\freefall.exe",
@@ -201,8 +209,8 @@ def problems(tables: dict[str, Table]) -> list[str]:
     if "Shortcut" not in tables:
         out.append("no Shortcut table: no Start menu entry")
     else:
-        launcher = shipped.get("freefall.cmd")
-        targets = {"[installfolder]freefall.cmd"} | ({f"[#{launcher}]".lower()} if launcher else set())
+        app = shipped.get("app\\freefall.exe")
+        targets = {"[installfolder]app\\freefall.exe"} | ({f"[#{app}]".lower()} if app else set())
         entry = [
             s
             for s in tables["Shortcut"]
@@ -211,13 +219,17 @@ def problems(tables: dict[str, Table]) -> list[str]:
             and s.get("Target", "").lower() in targets
         ]
         if not entry:
-            out.append("Shortcut table: no Start menu entry Freefall running freefall.cmd")
+            out.append("Shortcut table: no Start menu entry Freefall running app\\Freefall.exe")
+        elif not all(s.get("Icon_") for s in entry):
+            out.append("Shortcut table: the Start menu entry Freefall has no icon")
 
     if not any(
         re.fullmatch(r"[=+!*-]*PATH", e.get("Name", ""), re.IGNORECASE) and "[INSTALLFOLDER]bin" in e.get("Value", "")
         for e in tables.get("Environment", [])
     ):
         out.append("Environment table: bin\\ is not added to PATH")
+    if any("[installfolder]app" in e.get("Value", "").lower() for e in tables.get("Environment", [])):
+        out.append("Environment table: app\\ is on PATH, where its Freefall.exe hides the freefall command")
 
     dialogs = {d["Dialog"] for d in tables.get("Dialog", [])}
     shown = {a["Action"] for a in tables.get("InstallUISequence", [])}
@@ -235,10 +247,12 @@ def problems(tables: dict[str, Table]) -> list[str]:
     props = {p["Property"]: p["Value"] for p in tables.get("Property", [])}
     if props.get("UpgradeCode", "").upper() != UPGRADE_CODE:
         out.append(f"UpgradeCode is {props.get('UpgradeCode')!r}, expected {UPGRADE_CODE}: it would not upgrade 0.2.0")
+    if not props.get("ARPPRODUCTICON"):
+        out.append("Property table: no icon in Apps and features (ARPPRODUCTICON)")
     return out
 
 
-# --- what the client imports --------------------------------------------------
+# --- what a program imports ---------------------------------------------------
 
 
 def pe_imports(data: bytes) -> list[str]:
@@ -288,21 +302,39 @@ def runtime_imports(data: bytes) -> list[str]:
     return [n for n in pe_imports(data) if VC_RUNTIME.match(n)]
 
 
+def missing_runtime(python_dir: Path) -> list[str]:
+    """Each Visual C++ runtime DLL that something under `python_dir` imports and
+    Windows would not find: not in the importer's folder, nor python.exe's."""
+    found = []
+    top = {p.name.lower() for p in python_dir.iterdir()}
+    for f in sorted(python_dir.rglob("*")):
+        if f.suffix.lower() not in (".exe", ".dll", ".pyd"):
+            continue
+        here = top | {p.name.lower() for p in f.parent.iterdir()}
+        names = runtime_imports(f.read_bytes())
+        found += [f"{f.relative_to(python_dir)} needs {n}, which does not ship" for n in names if n.lower() not in here]
+    return found
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 3 or argv[1] not in ("tables", "imports"):
+    if len(argv) != 3 or argv[1] not in ("tables", "imports", "runtime"):
         print(__doc__.split("\n\n")[1], file=sys.stderr)
         return 2
     target = Path(argv[2])
     if argv[1] == "tables":
         found = problems(read_tables(target))
         what = f"{target.name}: the package"
+    elif argv[1] == "runtime":
+        found = missing_runtime(target)
+        what = f"{target.name}: the bundled Python"
     else:
         found = [f"needs {n}, which a clean Windows does not have" for n in runtime_imports(target.read_bytes())]
-        what = f"{target.name}: the client"
+        what = f"{target.name}: the program"
     for p in found:
         print(f"{what}: {p}", file=sys.stderr)
     if not found:
-        print(f"{what} is complete" if argv[1] == "tables" else f"{what} needs no Visual C++ runtime DLL")
+        good = {"tables": "is complete", "runtime": "brings every Visual C++ runtime DLL it needs"}
+        print(f"{what} {good.get(argv[1], 'needs no Visual C++ runtime DLL')}")
     return 1 if found else 0
 
 

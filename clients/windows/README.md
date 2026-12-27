@@ -120,7 +120,9 @@ particular apps, Windows versions and display configurations.
 the release client in `bin\` (added to PATH), the python.org Windows
 embeddable Python in `brain\python\` (version and SHA-256 pinned in the
 script), the brain and its dependencies next to it, `freefall-brain.cmd`
-to start it on loopback, and `freefall.cmd`, the Start menu entry. Only
+to start it on loopback, `freefall.cmd`, the same client as a console loop,
+and the desktop app `app\Freefall.exe` (`../windows-app`), the Start menu
+entry. What this fork changed is in `packaging/README.md`. Only
 `bin\` goes on PATH, so `bin\freefall-brain.cmd` runs the brain launcher one
 folder up: `freefall-brain.cmd` (arguments pass through, e.g. `--port 8799`)
 and `freefall-windows` both work by name in a new terminal (public #1105).

@@ -19,7 +19,7 @@ use crate::look::{self, card, palette, primary, segments, small, strong};
 use crate::native;
 use crate::providers::{self, PROVIDERS};
 use crate::speech::SpeechModel;
-use crate::state::{Connection, Outcome, Shared, State, Task};
+use crate::state::{Confirm, Connection, Outcome, Shared, State, Task};
 
 /// What other threads ask of the window.
 pub enum Event {
@@ -75,7 +75,11 @@ pub struct App {
     mics: Vec<String>,
     mic: Option<Mic>,
     speaker: Option<Speaker>,
-    spoken: usize,
+    /// The task whose replies were read aloud, and how many.
+    spoken: (Option<Instant>, usize),
+    talk_ended: u64,
+    /// Frames drawn so far.
+    frames: u32,
     speech: SpeechModel,
     hotkeys: Option<Hotkeys>,
     hotkey_notes: Vec<String>,
@@ -117,6 +121,9 @@ const MODES: [(Mode, &str, &str); 4] = [
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, parts: Parts) -> App {
         look::install(&cc.egui_ctx);
+        if parts.hidden {
+            native::cloak(true);
+        }
         let (tx, events) = parts.events;
         let mut app = App {
             view: if parts.settings.onboarded {
@@ -145,7 +152,9 @@ impl App {
             mics: Vec::new(),
             mic: None,
             speaker: None,
-            spoken: 0,
+            spoken: (None, 0),
+            talk_ended: 0,
+            frames: 0,
             speech: SpeechModel::new(parts.python),
             hotkeys: None,
             hotkey_notes: Vec::new(),
@@ -312,7 +321,6 @@ impl App {
         let text = self.input.trim().to_string();
         if !text.is_empty() {
             self.input.clear();
-            self.spoken = 0;
             self.send(Cmd::Ask(text));
         }
     }
@@ -321,6 +329,7 @@ impl App {
         self.visible = true;
         self.hidden_for_drive = false;
         self.focus_input = true;
+        native::cloak(false);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -335,7 +344,6 @@ impl App {
         if !down {
             // Dropping the recording hands over its last words first.
             if self.mic.take().is_some() {
-                self.spoken = 0;
                 self.send(Cmd::TalkEnd);
             }
             return;
@@ -366,6 +374,9 @@ impl App {
     fn event(&mut self, ctx: &egui::Context, e: Event) {
         match e {
             Event::Show | Event::Hotkey(HotkeyEvent::Open) | Event::Menu("open") => self.show_window(ctx),
+            // Keys the agent sends reach the shortcuts too: in Drive it could
+            // open the microphone by itself.
+            Event::Hotkey(HotkeyEvent::TalkDown) if self.shared.get().driving => {}
             Event::Hotkey(HotkeyEvent::TalkDown) => self.talk(true),
             Event::Hotkey(HotkeyEvent::TalkUp) => self.talk(false),
             Event::Menu("stop") => self.stop(),
@@ -399,10 +410,12 @@ impl App {
     /// Read new replies aloud, once each, when the user turned that on.
     fn speak(&mut self, s: &State) {
         let Some(task) = &s.task else { return };
-        if task.replies.len() < self.spoken {
-            self.spoken = 0;
-        }
-        let fresh = &task.replies[self.spoken.min(task.replies.len())..];
+        let read = if self.spoken.0 == Some(task.started) {
+            self.spoken.1
+        } else {
+            0
+        };
+        let fresh = &task.replies[read.min(task.replies.len())..];
         if self.settings.speak_replies && !fresh.is_empty() && self.mic.is_none() {
             if self.speaker.is_none() {
                 self.speaker = Speaker::start().map_err(|e| self.error = Some(e)).ok();
@@ -411,7 +424,7 @@ impl App {
                 sp.say(&fresh.join("\n"));
             }
         }
-        self.spoken = task.replies.len();
+        self.spoken = (Some(task.started), task.replies.len());
     }
 
     // ------------------------------------------------------------- views
@@ -680,6 +693,11 @@ impl App {
         if let Some(to) = &s.consent {
             self.consent_card(ui, to);
         }
+        if let Some(c) = &s.confirm
+            && let Some(yes) = card(ui, |ui| question(ui, c, 120.0))
+        {
+            self.send(Cmd::Confirm { id: c.id.clone(), yes });
+        }
         self.problems(ui, s);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             match &s.task {
@@ -875,7 +893,14 @@ impl App {
                             painter.circle_stroke(c, 6.0, egui::Stroke::new(2.0, p.hold));
                         }
                     }
-                    ui.label(&s.text);
+                    let state = match s.ok {
+                        Some(true) => "Done",
+                        Some(false) => "Did not work",
+                        None => "Now",
+                    };
+                    let r = ui.label(&s.text);
+                    ui.ctx()
+                        .accesskit_node_builder(r.id, |n| n.set_label(format!("{state}: {}", s.text)));
                     if let Some(e) = &s.error {
                         ui.label(small(ui, plain_error(e)));
                     }
@@ -1179,9 +1204,10 @@ impl App {
             });
             return;
         }
-        const SIZE: egui::Vec2 = vec2(420.0, 132.0);
-        const TITLE: &str = "Freefall asks";
-        let mut builder = ViewportBuilder::default()
+        const SIZE: egui::Vec2 = vec2(440.0, 190.0);
+        const TITLE: &str = "Freefall asks"; // not the main window's title
+        let builder = ViewportBuilder::default()
+            .with_visible(false) // `show_question` shows it
             .with_title(TITLE)
             .with_inner_size(SIZE)
             .with_decorations(false)
@@ -1189,12 +1215,13 @@ impl App {
             .with_taskbar(false)
             .with_active(false)
             .with_always_on_top();
-        if let Some((x, y)) = native::bottom_center(SIZE.x, SIZE.y, ctx.pixels_per_point()) {
-            builder = builder.with_position(egui::pos2(x, y));
-        }
+        let hint = match &self.settings.open_shortcut {
+            Some(k) if !self.visible => format!("With the keyboard: {k}, then answer in the window."),
+            _ => String::new(),
+        };
         let mut answer = None;
         ctx.show_viewport_immediate(ViewportId::from_hash_of("confirm"), builder, |ui, _| {
-            native::never_activate(TITLE);
+            native::show_question(TITLE, SIZE.x, SIZE.y);
             let p = palette(ui);
             egui::Frame::new()
                 .fill(p.surface)
@@ -1202,21 +1229,8 @@ impl App {
                 .inner_margin(16.0)
                 .show(ui, |ui| {
                     ui.set_min_size(ui.available_size());
-                    ui.label(strong("Freefall wants to do this:", 13.0));
-                    let summary: String = c.summary.chars().take(160).collect();
-                    ui.add(egui::Label::new(summary).wrap());
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        ui.horizontal(|ui| {
-                            if ui.button("No").clicked() {
-                                answer = Some(false);
-                            }
-                            if primary(ui, "Yes, do it").clicked() {
-                                answer = Some(true);
-                            }
-                            let left = (c.until - now).as_secs() + 1;
-                            ui.label(small(ui, format!("Counts as no in {left} s")));
-                        });
-                    });
+                    answer = question(ui, c, 72.0);
+                    ui.label(small(ui, hint.as_str()));
                 });
         });
         if let Some(yes) = answer {
@@ -1224,6 +1238,34 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
+}
+
+/// The question before a risky step and its answer. All of the text can be
+/// read: a long one scrolls. The buttons wait a moment, so the second click
+/// of a double-click never answers the next question.
+fn question(ui: &mut Ui, c: &Confirm, height: f32) -> Option<bool> {
+    let mut answer = None;
+    ui.label(strong("Freefall wants to do this:", 13.0));
+    ScrollArea::vertical()
+        .id_salt(("question", &c.id))
+        .max_height(height)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(&c.summary).wrap());
+        });
+    let left = c.until.saturating_duration_since(Instant::now());
+    let settled = c.seconds - left.as_secs_f64() > 0.6;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(settled, |ui| {
+            if ui.button("No").clicked() {
+                answer = Some(false);
+            }
+            if primary(ui, "Yes, do it").clicked() {
+                answer = Some(true);
+            }
+        });
+        ui.label(small(ui, format!("Counts as no in {} s", left.as_secs() + 1)));
+    });
+    answer
 }
 
 /// The client errors a person may see, in plain words.
@@ -1246,7 +1288,14 @@ fn plain_error(e: &str) -> String {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        // First, and only while the window shows: a hidden window keeps the
+        // eframe shows the window after its first frame, also when it was
+        // asked to start hidden: hide it once that frame is out.
+        if self.frames == 1 && !self.visible {
+            self.hide_window(ctx);
+        } else if self.frames == 0 {
+            ctx.request_repaint();
+        }
+        // Before the events, and only while the window shows: a hidden window keeps the
         // input of its last frame, the close request too, and acting on that
         // again would repaint forever and hide the window as it comes back.
         let closing = self.visible && ctx.input(|i| i.viewport().close_requested());
@@ -1262,6 +1311,10 @@ impl eframe::App for App {
             self.talk(false);
         }
         let s = self.shared.get();
+        if s.talk_ended != self.talk_ended {
+            self.talk_ended = s.talk_ended;
+            self.mic = None;
+        }
         self.speak(&s);
         // A question before the first frame needs the window.
         if s.consent.is_some() && !self.visible {
@@ -1270,7 +1323,8 @@ impl eframe::App for App {
         }
         // Out of the way of Drive's clicks and keys; back only when it had no
         // other way to show how it ended.
-        if s.driving && self.visible {
+        // A question may be answered in the window too, with the keyboard.
+        if s.driving && self.visible && s.confirm.is_none() {
             self.hide_window(ctx);
             self.hidden_for_drive = true;
         } else if !s.driving && self.hidden_for_drive {
@@ -1288,28 +1342,50 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        native::leave_out_of_capture();
+        if !cfg!(debug_assertions) || !std::env::args().any(|a| a == "--hold-question") {
+            native::leave_out_of_capture();
+        }
+        native::end_with_windows(&self.engine.tx);
+        self.frames = self.frames.saturating_add(1);
         #[cfg(debug_assertions)]
         self.shoot(ui.ctx());
         let s = self.shared.get();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette(ui).surface).inner_margin(18.0))
-            .show(ui, |ui| match self.view {
-                View::Setup(step) => {
-                    ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                        self.setup(ui, step);
-                        if let Some(e) = self.error.clone() {
-                            let c = palette(ui).cutaway;
-                            ui.label(RichText::new(e).color(c));
-                        }
-                    });
-                }
-                View::Home => self.home(ui, &s),
-                View::Settings => self.settings_view(ui, &s),
-                View::Activity => self.activity(ui, &s),
+            .show(ui, |ui| {
+                // A maximized or tiled window keeps lines short enough to read.
+                let side = ((ui.available_width() - 620.0) / 2.0).max(0.0);
+                let area = ui.max_rect().shrink2(vec2(side, 0.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| self.view(ui, &s));
             });
         self.confirm_window(&ui.ctx().clone(), &s);
     }
+}
+
+impl App {
+    fn view(&mut self, ui: &mut Ui, s: &State) {
+        match self.view {
+            View::Setup(step) => {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    self.setup(ui, step);
+                    if let Some(e) = self.error.clone() {
+                        let c = palette(ui).cutaway;
+                        ui.label(RichText::new(e).color(c));
+                    }
+                });
+            }
+            View::Home => self.home(ui, s),
+            View::Settings => self.settings_view(ui, s),
+            View::Activity => self.activity(ui, s),
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn save_ppm(img: &egui::ColorImage, file: &std::path::Path) {
+    let mut out = format!("P6 {} {} 255\n", img.width(), img.height()).into_bytes();
+    out.extend(img.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]));
+    let _ = std::fs::write(file, out);
 }
 
 /// Development: `--isolated --shots DIR` writes every view, light and dark,
@@ -1337,16 +1413,15 @@ impl App {
         let Some(dir) = self.shots.dir.clone().filter(|_| self.isolated) else {
             return;
         };
-        const NAMES: [&str; 11] = [
+        const NAMES: [&str; 12] = [
             "setup1", "setup2", "setup3", "home", "consent", "running", "failed", "drive", "model", "voice", "general",
+            "ask",
         ];
         let image = self.shots.image.lock().unwrap().take();
         if let Some(img) = image {
             let theme = if self.shots.at < NAMES.len() { "light" } else { "dark" };
             let name = NAMES[self.shots.at % NAMES.len()];
-            let mut out = format!("P6 {} {} 255\n", img.width(), img.height()).into_bytes();
-            out.extend(img.pixels().iter().flat_map(|p| [p.r(), p.g(), p.b()]));
-            let _ = std::fs::write(dir.join(format!("{name}-{theme}.ppm")), out);
+            save_ppm(&img, &dir.join(format!("{name}-{theme}.ppm")));
             self.shots.at += 1;
             self.shots.wait = 0;
         }
@@ -1395,6 +1470,15 @@ impl App {
             error: error.map(Into::into),
         };
         match name {
+            "ask" => {
+                s.begin("Send the note to Sam");
+                s.confirm = Some(Confirm {
+                    id: "k".into(),
+                    summary: "press return (the focused element is field \"Message\", where Return may send)".into(),
+                    until: Instant::now() + Duration::from_secs(50),
+                    seconds: 60.0,
+                });
+            }
             "consent" => s.consent = Some(vec!["OpenRouter (Anthropic model)".into()]),
             "running" | "failed" => {
                 let t = s.task.as_mut().expect("begun above");
@@ -1416,6 +1500,10 @@ impl App {
             _ => {}
         }
         self.shared.update(|now| *now = s);
+        if std::env::args().any(|a| a == "--hold-question") {
+            self.shots.at = NAMES.len() - 1;
+            self.shots.wait = 0;
+        }
         self.shots.wait += 1;
         if self.shots.wait == 4 {
             let slot = self.shots.image.clone();

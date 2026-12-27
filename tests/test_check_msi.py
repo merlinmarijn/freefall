@@ -20,7 +20,7 @@ spec = importlib.util.spec_from_file_location("check_msi", ROOT / "scripts" / "c
 check_msi = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check_msi)
 
-BIN, BRAIN, PY = "dBin", "dBrain", "dPy"
+APP, BIN, BRAIN, PY = "dApp", "dBin", "dBrain", "dPy"
 
 
 def rows(*cols: str):
@@ -39,6 +39,7 @@ def good() -> dict:
             d("ProgramFiles64Folder", "TARGETDIR", "PFiles64"),
             d("ProgramMenuFolder", "TARGETDIR", "."),
             d("INSTALLFOLDER", "ProgramFiles64Folder", "Freefall"),
+            d(APP, "INSTALLFOLDER", "app"),
             d(BIN, "INSTALLFOLDER", "bin"),
             d(BRAIN, "INSTALLFOLDER", "brain"),
             d(PY, BRAIN, "pyth~1|python"),
@@ -46,7 +47,7 @@ def good() -> dict:
         "Component": [
             c(k, v) for k, v in (("cLaunch", "INSTALLFOLDER"), ("cBrain", "INSTALLFOLDER"), ("cLic", "INSTALLFOLDER"))
         ]
-        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cCli", BIN)],
+        + [c("cBinBrain", BIN), c("cExe", BIN), c("cPy", PY), c("cCli", BIN), c("cApp", APP)],
         "File": [
             f("fLaunch", "cLaunch", "abcd.cmd|freefall.cmd"),
             f("fBrain", "cBrain", "efgh.cmd|freefall-brain.cmd"),
@@ -55,13 +56,15 @@ def good() -> dict:
             f("fExe", "cExe", "mnop.exe|freefall-windows.exe"),
             f("fPy", "cPy", "python.exe"),
             f("fCli", "cCli", "qrst.exe|freefall.exe"),
+            f("fApp", "cApp", "Freefall.exe"),
         ],
         "Shortcut": [
             {
                 "Shortcut": "FreefallStart",
                 "Directory_": "ProgramMenuFolder",
                 "Name": "Freefall",
-                "Target": "[INSTALLFOLDER]freefall.cmd",
+                "Target": "[INSTALLFOLDER]app\\Freefall.exe",
+                "Icon_": "FreefallIcon.exe",
             }
         ],
         "Environment": [{"Environment": "FreefallPath", "Name": "=-*PATH", "Value": "[~];[INSTALLFOLDER]bin"}],
@@ -75,7 +78,10 @@ def good() -> dict:
                 "Target": "Freefall is installed in [INSTALLFOLDER]. Start it from the Start menu: Freefall.",
             }
         ],
-        "Property": [{"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"}],
+        "Property": [
+            {"Property": "UpgradeCode", "Value": "{8CE23E8A-4ACA-422D-93C7-FC73103F1D20}"},
+            {"Property": "ARPPRODUCTICON", "Value": "FreefallIcon.exe"},
+        ],
     }
 
 
@@ -118,8 +124,15 @@ def test_the_v020_package_fails_on_every_missing_piece():
         (lambda t: t["File"].pop(5), "brain\\python\\python.exe"),
         # The freefall command on PATH (public #2555).
         (lambda t: t["File"].pop(6), "no bin\\freefall.exe"),
+        (lambda t: t["File"].pop(7), "no app\\Freefall.exe"),
+        # The desktop app next to the freefall command, or on PATH, would hide it.
+        (lambda t: t["Component"][-1].update(Directory_=BIN), "no app\\Freefall.exe"),
+        (lambda t: t["Environment"][0].update(Value="[~];[INSTALLFOLDER]bin;[INSTALLFOLDER]app"), "app\\ is on PATH"),
         (lambda t: t["Component"][0].update(Directory_=BIN), "no freefall.cmd"),
-        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall-brain.cmd"), "no Start menu entry"),
+        # The console launcher, which the entry ran before there was an app.
+        (lambda t: t["Shortcut"][0].update(Target="[INSTALLFOLDER]freefall.cmd"), "no Start menu entry"),
+        (lambda t: t["Shortcut"][0].update(Icon_=""), "Freefall has no icon"),
+        (lambda t: t["Property"].pop(), "ARPPRODUCTICON"),
         (lambda t: t["Shortcut"][0].update(Directory_="DesktopFolder"), "no Start menu entry"),
         (lambda t: t["Environment"][0].update(Value="[INSTALLFOLDER]"), "PATH"),
         (lambda t: t["InstallUISequence"].pop(), "ExitDialog"),
@@ -136,7 +149,7 @@ def test_each_missing_piece_fails(change, needle):
 
 def test_a_shortcut_to_the_file_key_and_a_dot_folder_pass():
     t = good()
-    t["Shortcut"][0]["Target"] = "[#fLaunch]"
+    t["Shortcut"][0]["Target"] = "[#fApp]"
     # "." adds no folder; "target:source" keeps the target.
     t["Directory"].append({"Directory": "dSame", "Directory_Parent": "INSTALLFOLDER", "DefaultDir": ".:src"})
     t["Component"][0]["Directory_"] = "dSame"
@@ -201,6 +214,28 @@ def test_the_command_line_exits_1_and_names_the_dll(tmp_path):
         text=True,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_the_bundled_python_brings_its_runtime(tmp_path):
+    """ONNX Runtime needs msvcp140.dll and msvcp140_1.dll, which python.org does
+    not ship and a clean Windows does not have. The build machine has them, so
+    only the files say whether the package is complete."""
+    capi = tmp_path / "Lib/site-packages/onnxruntime/capi"
+    capi.mkdir(parents=True)
+    (tmp_path / "python.exe").write_bytes(pe(["VCRUNTIME140.dll", "KERNEL32.dll"]))
+    (tmp_path / "vcruntime140.dll").write_bytes(pe(["KERNEL32.dll"]))
+    (capi / "ort.pyd").write_bytes(pe(["MSVCP140.dll", "VCRUNTIME140.dll", "MSVCP140_1.dll"]))
+    (capi / "notes.txt").write_text("not a program")
+    where = str(Path("Lib/site-packages/onnxruntime/capi/ort.pyd"))
+    assert check_msi.missing_runtime(tmp_path) == [
+        f"{where} needs MSVCP140.dll, which does not ship",
+        f"{where} needs MSVCP140_1.dll, which does not ship",
+    ]
+    assert check_msi.main(["check_msi.py", "runtime", str(tmp_path)]) == 1
+    # Next to python.exe or next to the module: Windows looks in both.
+    (tmp_path / "msvcp140.dll").write_bytes(pe(["VCRUNTIME140.dll"]))
+    (capi / "msvcp140_1.dll").write_bytes(pe(["VCRUNTIME140.dll"]))
+    assert check_msi.main(["check_msi.py", "runtime", str(tmp_path)]) == 0
 
 
 def test_msiinfo_export_is_read_by_column_name(monkeypatch):
@@ -327,4 +362,8 @@ def test_the_build_links_the_c_runtime_in_and_checks_the_client():
     copied = script.index('-Destination (Join-Path $Stage "bin")')
     check = script.index('check_msi.py") imports (Join-Path $Stage "bin\\freefall-windows.exe")')
     assert copied < check < script.index("4/4 MSI")
+    app = script.index('check_msi.py") imports (Join-Path $Stage "app\\Freefall.exe")')
+    assert script.index('-Destination (Join-Path $Stage "app\\Freefall.exe")') < app < script.index("4/4 MSI")
+    # Both builds run with those flags: the second one ends before they are put back.
+    assert script.index("--bin Freefall ") < script.index("$env:RUSTFLAGS = $PreviousRustFlags")
     assert 'throw "the client needs a Visual C++ runtime DLL' in script[check:]

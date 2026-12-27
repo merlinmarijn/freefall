@@ -71,6 +71,9 @@ pub struct State {
     pub notice: Option<String>,
     /// Drive acts now: the window keeps out of its way.
     pub driving: bool,
+    /// Counts the recordings the engine gave up on: the window lets go of
+    /// the microphone when it changes.
+    pub talk_ended: u64,
     /// Local notes for the Details view and bug reports; typed text is
     /// already replaced by its length (`typed::without_typed_text`).
     pub log: VecDeque<String>,
